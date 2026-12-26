@@ -7,6 +7,7 @@
   <a href="docs/setup.md">Setup guide</a> ·
   <a href="#working-together">Features</a> ·
   <a href="#build-and-test">Build from source</a> ·
+  <a href="#support">Support</a> ·
   <a href="LICENSE">MIT license</a>
 </p>
 
@@ -62,6 +63,10 @@ python tools/package_plus.py
 ```
 
 Find the resulting archives in `dist/`. The server and mocked Studio tests use temporary projects on loopback. A real team session still needs testing on the target network.
+
+## Support
+
+Have a question about Uncreate+ or need help getting started? Message me on Discord at **`6ircartier`**.
 
 ## Credits
 
