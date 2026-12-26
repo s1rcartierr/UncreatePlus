@@ -51,6 +51,7 @@ local VALUE_PROPS: { string } = { "Value", "Name", "Parent" }
 
 export type Registry = typeof(setmetatable(
 	{} :: {
+		_skip: {[string]: boolean},
 		_byId: { [string]: Instance },
 		_idOf: { [Instance]: string },
 		_conns: { [Instance]: { RBXScriptConnection } },
@@ -83,6 +84,7 @@ end
 function Registry.new(onProp: ChangeHandler, onAttr: ChangeHandler): Registry
 	local guid = string.lower((string.gsub(HttpService:GenerateGUID(false), "-", "")))
 	local self = setmetatable({
+		_skip = {},
 		_byId = {},
 		_idOf = {},
 		_conns = {},
@@ -133,12 +135,30 @@ function Registry.IsRoot(self: Registry, inst: Instance): boolean
 	return self._rootIdOf[inst] ~= nil
 end
 
+function Registry.Configure(self: Registry, rules: string)
+    table.clear(self._skip)
+    local names = {}
+    for _, piece in string.split(rules, ",") do
+        local path = piece:match("^%s*(.-)%s*$") or ""
+        if path ~= "" and not self._skip[path] then
+            local root, child = path:match("^([%a]+)/([^/,]+)$")
+            assert(root and child and self._rootById["@"..root], "Expected Root/TopLevelName: "..path)
+            self._skip[path] = true
+            table.insert(names, path)
+        end
+    end
+    table.sort(names)
+    return table.concat(names, ",")
+end
+
 -- Direct children of a root that sync never touches.
 function Registry.IsExcludedTopLevel(self: Registry, child: Instance, root: Instance): boolean
 	if self._rootIdOf[child] ~= nil or child:IsA("Terrain") then
 		return true
 	end
-	return root:IsA("Workspace") and child:IsA("Camera")
+	local rootId = self._rootIdOf[root]
+    if rootId and self._skip[rootId:sub(2).."/"..child.Name] then return true end
+    return root:IsA("Workspace") and child:IsA("Camera")
 end
 
 -- Children of a root that belong in a snapshot, in GetChildren order.
@@ -221,13 +241,14 @@ end
 -- attribute when it is missing or collides with another live instance.
 function Registry.Stamp(self: Registry, inst: Instance, nextId: IdSource?): string
 	local current = inst:GetAttribute(ATTR)
-	if type(current) == "string" and current ~= "" then
+	if type(current) == "string" and current ~= "" and current:sub(1,1) ~= "@" then
 		local owner = self._byId[current]
 		if not owner or owner == inst then
 			return current
 		end
 	end
 	local id = if nextId then nextId() else self:NewId()
+    while self:Find(id) do id = if nextId then nextId() else self:NewId() end
 	inst:SetAttribute(ATTR, id)
 	return id
 end
@@ -241,7 +262,7 @@ function Registry.Register(self: Registry, inst: Instance, id: string)
 	self:Unregister(inst)
 	local previous = self._byId[id]
 	if previous and previous ~= inst then
-		self:Unregister(previous)
+		error("Duplicate synchronized identity "..id.." on "..inst.Name, 0)
 	end
 	self._byId[id] = inst
 	self._idOf[inst] = id

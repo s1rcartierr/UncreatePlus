@@ -24,6 +24,9 @@ export type Net = typeof(setmetatable(
 	{} :: {
 		_base: string,
 		_key: string,
+	_sid: string,
+	_epoch: string,
+	_client: number,
 		_sent: { number }, -- os.clock() of recent requests, oldest first
 	},
 	Net
@@ -40,7 +43,7 @@ local function normalizeBase(url: string): string
 end
 
 function Net.new(baseUrl: string, key: string): Net
-	return setmetatable({ _base = normalizeBase(baseUrl), _key = key, _sent = {} }, Net)
+	return setmetatable({ _sid = HttpService:GenerateGUID(false), _epoch = "", _client = 0, _base = normalizeBase(baseUrl), _key = key, _sent = {} }, Net)
 end
 
 function Net.Base(self: Net): string
@@ -79,10 +82,13 @@ end
 -- Raw request. Returns (ok, status, body).
 function Net.Request(self: Net, method: "GET" | "POST", path: string, body: string?): (boolean, number, string)
 	self:_pace()
-	local options: { [string]: any } = {
+	if path:sub(1,6)=="/snap/" and not path:find("client=",1,true) then
+        path ..= (if path:find("?",1,true) then "&" else "?") .. "client=" .. self._client
+    end
+    local options: { [string]: any } = {
 		Url = self._base .. path,
 		Method = method,
-		Headers = { ["X-Key"] = self._key },
+		Headers = { ["X-Key"] = self._key, ["X-Session"] = self._sid, ["X-Epoch"] = self._epoch },
 	}
 	if method == "POST" then
 		options.Body = body or ""

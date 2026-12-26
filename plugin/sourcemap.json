@@ -1,5 +1,5 @@
 {
- "name": "Uncreate",
+ "name": "UncreatePlus",
  "className": "Script",
  "filePaths": [
   "src/init.server.luau"

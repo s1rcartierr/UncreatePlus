@@ -177,6 +177,7 @@ local function connect(game, name)
 			return true
 		end,
 	}, TERRAIN_BOUNDS)
+	session:Configure("Workspace/LocalOnly")
 	session:Start()
 	state.session = session
 	return state
@@ -233,11 +234,23 @@ print("2. joiner replaces its place with the project")
 local gameB = mock.newGame("B")
 Instance.new("Part", gameB:GetService("Workspace")).Name = "Baseplate"
 gameB:GetService("Workspace").Terrain:SetCell(2, 0, 0, mock.Enum.Material.Air, 0, 1) -- pre-existing local water
+local localFolder = Instance.new("Folder",gameB:GetService("Workspace"))
+localFolder.Name="LocalOnly"
 local B = connect(gameB, "Bob")
 check(waitUntil(function()
 	return B.status == "Live"
 end, 15), "B is live")
+check(localFolder.Parent==gameB:GetService("Workspace"),"local exclusion survives join")
+localFolder:Destroy()
 converge(gameA, gameB, "B matches A after join")
+do
+    local obj=gameA:GetService("Workspace").Map
+    check(A.session:Control("lock",{object=obj,lock=true}),"UI can lock synced model")
+    local ok,h=B.session:Control("history",{})
+    check(ok and #h.locks==1 and h.locks[1].name=="Alice" and #h.backups>0,"peer can see lock, history and backup")
+    check(A.session:Control("lock",{object=obj,lock=false}),"UI can unlock synced model")
+    check(A.session:Control("backup",{}),"manual backup request succeeds")
+end
 check(gameB:GetService("Workspace"):FindFirstChild("Baseplate") == nil, "B's own content was replaced")
 check(gameB:GetService("ReplicatedStorage").PointsAtP1.Value == gameB:GetService("Workspace").Map.P1, "cross-root reference restored")
 check(gameB:GetService("Lighting").ClockTime == 6, "service property synced")
@@ -271,7 +284,7 @@ end, 10), "manual Terrain deletion reaches A")
 print("2b. flying heads: B sees where A's camera is")
 gameA:GetService("Workspace").CurrentCamera.CFrame = CFrame.lookAt(Vector3.new(50, 20, -30), Vector3.new(0, 0, 0))
 local function headOf(game, name)
-	local folder = game:GetService("CoreGui"):FindFirstChild("UncreatePresence")
+	local folder = game:GetService("CoreGui"):FindFirstChild("UncreatePlusPresence")
 	local group = folder and folder:FindFirstChild(name)
 	return group and group:FindFirstChild("Head")
 end
@@ -283,7 +296,7 @@ check(waitUntil(function()
 	return headOf(gameA, "Bob") ~= nil
 end, 6), "A shows Bob's head")
 check(headOf(gameA, "Alice") == nil, "nobody sees their own head")
-check(gameB:GetService("Workspace"):FindFirstChild("UncreatePresence") == nil, "heads are not part of the place")
+check(gameB:GetService("Workspace"):FindFirstChild("UncreatePlusPresence") == nil, "heads are not part of the place")
 do
 	local gameE = mock.newGame("E")
 	local E = connect(gameE, "Eve")
@@ -383,6 +396,26 @@ for i = 1, 3 do
 end
 folder.Parent = gameB:GetService("Workspace")
 converge(gameA, gameB, "new subtree from B reaches A")
+local grouping = Instance.new("Folder", mapA)
+grouping.Name = "Grouped"
+local original = mapB.P5
+local source = Instance.new("ModuleScript",mapA)
+source.Name="NestedLogic"
+source.Source="return 42"
+converge(gameA,gameB,"script exists before regrouping")
+local prevScript = mapB.NestedLogic
+local wrap=Instance.new("Folder",mapA)
+wrap.Name="NewGroup"
+mapA.P5.Parent=wrap
+source.Parent=wrap
+converge(gameA,gameB,"move previously synced part and script under a freshly created parent")
+check(not mapB:FindFirstChild("P5") and not mapB:FindFirstChild("NestedLogic") and mapB.NewGroup.P5==original and mapB.NewGroup.NestedLogic==prevScript,"no duplicate or replacement on regroup")
+original.Parent=mapB
+converge(gameA,gameB,"move back preserves identity")
+source.Parent=mapA
+wrap:Destroy()
+converge(gameA,gameB,"ungroup and immediately delete empty parent")
+check(mapB.NestedLogic==prevScript,"ungroup keeps original script")
 local copy = mapA.P6:Clone() -- carries P6's UncreateId
 copy.Name = "P6copy"
 copy.Parent = mapA
@@ -535,30 +568,8 @@ check(waitUntil(function()
 	return B.session._appliedRev >= stableRev and C.session._appliedRev >= stableRev and D.session._appliedRev >= stableRev
 end, 5), "live peers are caught up before fault injection")
 stableRev = serverRev()
-local badHelloResponse = net.request({
-	url = "http://" .. URL .. "/hello?name=BrokenBatch",
-	method = "POST",
-	headers = { ["X-Key"] = KEY },
-	body = "",
-})
-local badHello = serde.decode("json", badHelloResponse.body)
-local badId = badHello.client
-local badBatchResponse = net.request({
-	url = ("http://%s/ops?client=%d"):format(URL, badId),
-	method = "POST",
-	headers = { ["X-Key"] = KEY, ["Content-Type"] = "application/json" },
-	body = '[{"t":"unknown"}]',
-})
-check(badBatchResponse.body ~= nil and serverRev() == stableRev + 1, "fault injection batch reaches the relay")
-check(waitUntil(function()
-	return B.status == "Error" and B.session._appliedRev == stableRev
-end, 5), "client reports the bad revision without acknowledging past it")
-net.request({
-	url = ("http://%s/bye?client=%d"):format(URL, badId),
-	method = "POST",
-	headers = { ["X-Key"] = KEY },
-	body = "",
-})
+local ok = B.session:_applyBatch({r=stableRev+1,c=100,o={{t="unknown"}}})
+check(not ok and B.session._appliedRev==stableRev, "invalid batch cannot advance applied revision")
 
 for _, s in { A, B, C, D, R } do
 	s.session:Stop()

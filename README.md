@@ -1,117 +1,68 @@
-# Uncreate-roblox
+<p align="center">
+  <img src="docs/cover.png" width="100%" alt="Uncreate+ — Build together in Roblox Studio.">
+</p>
 
-Свой **Team Create** для Roblox Studio. Сервер проекта работает у вас, Studio подключается к нему плагином.
-Открыли пустой Baseplate, даже несохранённый, нажали **Connect** и у вас весь проект.
+<p align="center">
+  <strong>Self-hosted collaboration for Roblox Studio</strong><br>
+  <a href="docs/setup.md">Setup guide</a> ·
+  <a href="#working-together">Features</a> ·
+  <a href="#build-and-test">Build from source</a> ·
+  <a href="LICENSE">MIT license</a>
+</p>
+
+Edit the same place with a small team. One person runs the server. Everyone works inside Roblox Studio, sees teammates' cameras and edits parts and Luau scripts together.
+
+Uncreate+ is an independent fork of [proziom/Uncreate-roblox](https://github.com/proziom/Uncreate-roblox). This preview uses **protocol 3**. Use the Plus plugin and server together.
+
+## Inside Studio
+
+| Connect | History & backups |
+| :---: | :---: |
+| ![Connection form](docs/form.png) | ![Change list and restore controls](docs/demoHistory.png) |
+
+Captured in Studio with sample profiles and activity.
+
+## Quick start
+
+| Download | Who needs it | What's inside |
+| --- | --- | --- |
+| `UncreatePlus-Windows.zip` | Host | Launcher, Windows server and Studio plugin |
+| `UncreatePlus-Friend.zip` | Collaborator | Studio plugin and setup guide |
+
+Use the archives attached to a release, or [build them locally](#build-and-test). GitHub's **Download ZIP** contains the source tree.
+
+1. **Host** — Extract the Windows archive and run `start-server.bat`. Choose a project and a private network. Keep the console open.
+2. **Everyone** — Install `UncreatePlus.rbxmx` in the local Studio Plugins folder and reopen Studio. Open **Plugins → Uncreate+ → Servers**.
+3. **Host** — Enter the printed address and your Owner key. On an empty server, check the project name and confirm the initial upload from your authoritative place.
+4. **Collaborators** — Use the host address and the single role key shared with you. Start in an empty place or save your work before confirming the download.
 
 > [!WARNING]
-> Антивирус может ругаться на `uncreate-server.exe`: это неподписанная программа, которая открывает сетевой порт
+> Joining an existing project replaces synced content in the open place and resets undo history. Use a trusted private network. The built-in server uses plain HTTP. Keep the Owner key and the project data directory private.
 
-> [!CAUTION]
-> Всегда задавайте **ключ** (пароль сервера). Без ключа к вашему проекту сможет подключиться любой, кто знает адрес
+## Working together
 
-## Использование
+- **Saved servers** — Return to a project from a saved card. Storing the access key locally is optional.
+- **Live editing** — Move grouped parts and scripts while preserving their identities. Retry interrupted operations without replaying accepted changes.
+- **Object locks** — Reserve a model and its descendants while you work. Choose Owner, Developer, Builder or Viewer access for each collaborator.
+- **History and recovery** — See who changed what, take an on-demand backup or restore a previous revision. Changed projects back up every five minutes by default.
+- **Rojo coexistence** — Exclude top-level source trees that Rojo manages. Use the same exclusions on every machine.
 
-> [!NOTE]
-> Код в самом репозитории не собран. Для работы нужен готовый архив `Uncreate-roblox-<версия>.zip` со страницы Releases
+Read the [setup guide](docs/setup.md) for role limits, snapshots, Terrain, recovery and migration from the original server.
 
-1. Скачайте архив `Uncreate-roblox-<версия>.zip` из [**Releases**](../../releases) и распакуйте его в любую папку
-2. **Сервер.** Откройте `start-server.bat` блокнотом и поменяйте три строки: `PROJECT` - название проекта (латиницей, без пробелов), `KEY` - пароль, `PORT` - порт. Сохраните и запустите файл двойным кликом
-   - Откроется cmd это сервер. Не закрывайте его, пока работаете
-   - Если Windows спросит про брандмауэр то разрешите
-   - Проект хранится в папке с его названием рядом с батником (например, `MyGame`). Разные названия = разные проекты
-   - В окне сервер сразу пишет адреса, по которым к нему можно подключиться
-3. **Плагин.** Скопируйте **один файл** `Uncreate-roblox.rbxmx` в папку плагинов Studio: вкладка **Plugins** → **Plugins Folder**. Перезапустите Studio
-4. **Первый участник** нажимает **Uncreate**, вводит адрес сервера, ключ и имя, затем **Connect**.
-   - Studio спросит разрешение на HTTP-запросы - разрешите
-   - Сервер пуст, поэтому плагин предложит сделать **текущий плейс** проектом. Так переносится существующая игра: откройте её `.rbxl` и подключитесь
-5. **Остальные** открывают пустой Baseplate и подключаются так же. Плагин предупредит, что содержимое плейса будет **заменено** проектом с сервера
+## Build and test
 
-Адрес сервера: `127.0.0.1:7878` на своём компьютере, `IP:7878` для друзей (раздел «Как подключить друзей» ниже)
+Use Windows, Python 3.12 and [Lune 0.11.2](https://github.com/lune-org/lune/releases/tag/v0.11.2) on PATH.
 
-## Файлы
-
-- `start-server.bat` запуск сервера на Windows. Внутри задаются название проекта, ключ и порт
-- `bin/uncreate-server.exe` сервер для Windows. Параметры: `--port 7878`, `--key пароль`, `--data папка`, `--bind 0.0.0.0`
-- `bin/uncreate-server-linux-x86_64` сервер для Linux (например, для VPS)
-- `Uncreate-roblox.rbxmx` плагин для Studio
-- `MyGame/` (по названию проекта) появляется после первого запуска. Здесь лежит весь проект: снимок и журнал изменений
-
-## Как подключить друзей
-
-Плагину друга нужно достучаться до порта сервера (по умолчанию `7878`) на вашем компьютере (например через RadminVPN)
-
-- **Одна домашняя сеть (один роутер)** - ничего ставить не нужно. Друг вводит адрес вида `192.168.x.x:7878`
-- **Виртуальная локальная сеть** - Radmin VPN. Вы и друг ставите программу и входите в одну сеть, друг вводит ваш адрес в этой сети
-- **VPS** - арендованный сервер
-
-Трафик идёт по HTTP без шифрования. Через открытый интернет лучше работать в виртуальной сети или поставить перед сервером прокси с HTTPS (Caddy, nginx) и вводить в плагине адрес `https://…`
-
-## Что синхронизируется
-
-Workspace (Terrain входит в снимки проекта и обновляется вручную кнопкой `Update Terrain`), Lighting, MaterialService, ReplicatedFirst, ReplicatedStorage, ServerScriptService, ServerStorage, StarterGui, StarterPack, StarterPlayer, SoundService, Teams
-
-- Создание, удаление, перемещение, копирование, вырезать/вставить, переименование
-- Свойства всех распространённых типов: Vector3, CFrame, Color3, UDim2, Enum, NumberSequence, Font, ссылки на объекты и т.д
-- Атрибуты и теги (CollectionService): добавление и снятие тега у любого объекта
-- Совместное редактирование открытых скриптов: изменения передаются операциями CRDT, конкурентные вставки сходятся без потери символов; закрытые скрипты сохраняют общий текст в снимке
-- **Terrain в указанной области:** чанки 32×16×32 ячеек по 4 studs; фоновое сканирование отключено, изменения отправляются по нажатию `Update Terrain`, снимки содержат занятые чанки и очищают область при загрузке
-- Основные свойства сервисов: освещение, гравитация, настройки StarterPlayer
-- **Присутствие, как в Team Create:** в окне плагина видно, кто в сети, во вьюпорте летают головы коллег там, где их камера, с именем над ними.
-
-## Ограничения
-
-- Terrain ограничен bounds, указанными в поле подключения. По умолчанию это `-512,-128,-512,512,256,512` studs; за пределами этой области изменения не передаются. Bounds сохраняются в снимке проекта и становятся общими для участников.
-- Фоновое сканирование Terrain отключено, потому что Studio не даёт надёжного события для каждой voxel-правки. После редактирования нажмите `Update Terrain`; эта ручная операция и создание снимка читают чанки в заданных bounds. Уменьшите bounds, если синхронизируете только часть карты.
-- Совместный текст работает через открытый Script Editor (`ScriptDocument`). При конфликтующих заменах результат может выглядеть иначе, чем при последовательном наборе; конкурентные вставки сохраняются и все участники сходятся к одному тексту.
-- Каждый объект получает атрибут `UncreateId`, это его постоянный идентификатор. Не удаляйте его
-
-## Сборка и тесты
-
-Сервер собирается любым компилятором C11, зависимостей нет:
-
-```sh
-# Linux / macOS
-cc -O2 -std=c11 -o uncreate-server server/uncreate-server.c
-# Windows (MinGW / MSYS2)
-gcc -O2 -std=c11 -o uncreate-server.exe server/uncreate-server.c -lws2_32
+```powershell
+python server/test_plus.py
+python tools/test_plus.py
+python -m pip install "pyinstaller>=6.10,<7"
+python -m PyInstaller --clean -y --onefile -n UncreatePlusServer server/plus.py
+python tools/package_plus.py
 ```
 
-Плагин собирается из `plugin/src/` в один файл:
+Find the resulting archives in `dist/`. The server and mocked Studio tests use temporary projects on loopback. A real team session still needs testing on the target network.
 
-```sh
-python3 plugin/build.py      # → plugin/Uncreate-roblox.rbxmx
-```
+## Credits
 
-Тесты (нужен [Lune](https://github.com/lune-org/lune) и `cc`/`gcc`):
-
-```sh
-plugin/test/run_e2e.sh
-```
-
-Скрипт собирает и проверяет C-сервер, запускает unit-тесты CRDT текста и end-to-end тесты с несколькими «Studio» на модели движка через настоящий сервер. Дополнительно проверяются восстановление ID клиентов после compaction/restart, безопасный отказ snapshot-коммита, защита локальных правок при полном resync, атомарность изменений CRDT-текста, быстрые преобразования позиций в больших скриптах, отсутствие фонового Terrain-сканирования и ручную отправку изменений кнопкой `Update Terrain`, а также остановку на некорректном удалённом пакете без продвижения ревизии. Для Lune не в `PATH` задайте `LUNE_BIN=/путь/к/lune`.
-
-## Как это устроено
-
-Проект на сервере - это **snapshot** (блоки rbxm, которые Studio сама сериализует через `SerializationService`, плюс сжатие zstd) и **журнал** пакетов изменений. Сервер только нумерует, хранит и раздаёт данные Roblox
-
-- **Вход** - бинарным снимком: тысячи объектов приходят за несколько запросов
-- **Дальше** - только изменения. Плагин склеивает все правки за 0.15 с в один пакет
-- **Доставка** - long-poll: сервер отвечает сразу, как только кто-то прислал пакет
-- Когда журнал разрастается, сервер просит одного из участников загрузить свежий снимок и обрезает журнал
-
-<details>
-<summary>Протокол</summary>
-
-Пакет - JSON-массив операций, сервер присваивает ему номер ревизии
-HTTP API (ключ в заголовке `X-Key`): `POST /hello`, `GET /poll`, `POST /ops`, `POST /presence`, `GET /snap/manifest`, `GET /snap/chunk`, `POST /snap/begin|part|commit`, `POST /import`, `GET /status`.
-Загрузить `.rbxm` в проект без Studio:
-
-```sh
-curl -H "X-Key: пароль" --data-binary @map.rbxm "http://IP:7878/import?into=Workspace"
-```
-
-</details>
-
-## Лицензия
-
-[MIT](LICENSE)
+Based on [Uncreate-roblox at 47ee310](https://github.com/proziom/Uncreate-roblox/tree/47ee310) by its contributors. Maintained independently by [s1rcartierr](https://github.com/s1rcartierr). Released under the [MIT license](LICENSE).

@@ -114,7 +114,7 @@ export type Callbacks = {
 
 -- One op batch being built or waiting in the outbox. `keys` are the conflict
 -- keys it carries; each is counted in _keyInflight until the server acks.
-type Outgoing = { ops: { Op }, keys: { string } }
+type Outgoing = { seq: number?, body: string?, ops: { Op }, keys: { string } }
 
 local Session = {}
 Session.__index = Session
@@ -147,6 +147,11 @@ export type Session = typeof(setmetatable(
 		_status: Types.Status,
 		_clientId: number, -- 0 while not registered with the server
 		_project: string,
+        _role: string,
+        _seq: number,
+        _rules: string,
+        _blocked: boolean,
+        _exclusive: boolean,
 		_appliedRev: number,
 		_hooks: { RBXScriptConnection },
 		-- local changes not yet turned into ops (taken by each flush)
@@ -221,7 +226,7 @@ function Session.new(url: string, key: string, name: string, callbacks: Callback
 		_gen = 0,
 		_status = "Idle" :: Types.Status,
 		_clientId = 0,
-		_project = "",
+		_project = "", _role = "", _seq = 0, _rules = "", _blocked = false, _exclusive = false,
 		_appliedRev = 0,
 		_hooks = {},
 		_dirty = {},
@@ -256,8 +261,9 @@ function Session.Start(self: Session)
 			self:_run(gen, false)
 		end)
 		if not ok and self._gen == gen then
-			self:_setStatus("Error", tostring(err))
-			self:_teardown()
+			self:_bye()
+            self:_teardown()
+            self:_setStatus("Error", tostring(err))
 		end
 	end)
 end
@@ -438,10 +444,15 @@ function Session._hello(self: Session): Types.Hello
 		error(Strings.ErrNoAnswer:format(self._net:Base(), tostring(reply)), 0)
 	end
 	local hello: Types.Hello = reply
-	if hello.proto ~= 2 then
+	if hello.proto ~= 3 then
 		error(Strings.ErrProtocol, 0)
 	end
-	self._clientId = hello.client
+	if self._net._epoch ~= "" and self._net._epoch ~= hello.epoch then
+        error("Project changed. Save your place locally before reconnecting.", 0)
+    end
+    self._role = hello.role
+    self._net._client, self._net._epoch = hello.client, hello.epoch
+    self._clientId = hello.client
 	self._project = hello.project or "project"
 	return hello
 end
@@ -465,12 +476,30 @@ function Session._run(self: Session, gen: number, isResync: boolean)
 		return
 	end
 	local isEmptyServer = not hello.hasSnap and hello.rev == 0
-	local question = if isEmptyServer then Strings.ConfirmHost else Strings.ConfirmJoin
-	if not isResync and not self._cb.Confirm(question) then
-		self:Stop()
-		return
-	end
-	if isEmptyServer then
+	if isEmptyServer and self._role ~= "Owner" then error("Owner must host the first snapshot.",0) end
+    if not isEmptyServer and self._rules ~= hello.rules then
+        error("Different exclusions. Set Settings to: "..(if hello.rules=="" then "(empty)" else hello.rules),0)
+    end
+    local stats = {}
+    local total = 0
+    for _,rootId in self._reg:RootIds() do
+        local n = 0
+        for _,child in self._reg:SyncedChildren(self._reg:Root(rootId) :: Instance) do
+            n += 1 + #child:GetDescendants()
+        end
+        if n>0 then table.insert(stats,rootId:sub(2).." ("..n..")") end
+        total += n
+    end
+    local title = ("%s  /  %s  /  rev %d"):format(self._project,self._role,hello.rev)
+    local action = if isEmptyServer then "Upload this place to the empty server?" else
+        ("Replace local content with %d server objects? Save a local copy first. Terrain inside the server bounds is replaced."):format(hello.count)
+    local question = title.."\n\n"..action.."\n\nLocal: "..total.." objects\n"..table.concat(stats,", ").."\n\nExcluded: "..(if self._rules=="" then "None" else self._rules)
+    if not isResync and not self._cb.Confirm(question) then
+        self:Stop()
+        return
+    end
+    if self._gen ~= gen then return end
+    if isEmptyServer then
 		self:_host(gen)
 	else
 		self:_join(gen, hello)
@@ -508,7 +537,6 @@ end
 -- Replaces this place's content with the server's project.
 function Session._join(self: Session, gen: number, hello: Types.Hello)
 	self:_setStatus("Loading", Strings.StatusDownloading)
-	self:_clearLocal()
 	if hello.hasSnap then
 		local restarted = self:_loadSnapshot(gen)
 		if restarted or self._gen ~= gen then
@@ -544,7 +572,13 @@ function Session._loadSnapshot(self: Session, gen: number): boolean
 	local manifest = header.manifest
 	local reg = self._reg
 	local started = os.clock()
-	local instanceChunks = manifest.chunks or {}
+	-- Stage the whole snapshot off-tree so network, decoding and duplicate-ID
+    -- failures cannot erase the open place. Retry a newer revision before commit.
+    local staged = {}
+    local seen = {}
+    local terrainData = {}
+    local textData = {}
+    local instanceChunks = manifest.chunks or {}
 	for chunkIndex, chunk in instanceChunks do
 		if self._gen ~= gen then
 			return false
@@ -560,13 +594,41 @@ function Session._loadSnapshot(self: Session, gen: number): boolean
 		if root and rootId then
 			local nextId = Registry.SequentialIds(("s%d.%d."):format(header.snapRev, chunkIndex))
 			for _, inst in SerializationService:DeserializeInstancesAsync(raw) do
-				self:_placeRemote(inst, root, rootId, nextId)
+				assert(not reg:IsExcludedTopLevel(inst,root),"Snapshot overlaps a local exclusion")
+                Registry.Walk(inst,function(obj)
+                    local id = obj:GetAttribute(Registry.ATTR)
+                    if id then
+                        assert(not seen[id] and not reg:IsRoot(obj) and id:sub(1,1)~="@", "Conflicting IDs in snapshot. Local place kept.")
+                        seen[id]=true
+                    end
+                end)
+                table.insert(staged,{inst,root,rootId,nextId})
 			end
 		end
 		self:_setStatus("Loading", Strings.StatusDownloadingPart:format(chunkIndex, #instanceChunks))
 	end
 
-	-- TerrainRegion is not serializable through SerializationService. Restore
+	if manifest.terrain then
+        local bounds,why = TerrainSync.FromWire(manifest.terrain.bounds)
+        assert(bounds, why or "Invalid Terrain bounds")
+        for i,saved in manifest.terrain.chunks or {} do
+            if self._gen ~= gen then return false end
+            local raw = Snapshot.FetchBlob(self._net, header.snapRev, saved.first, saved.n, saved.zstd == 1)
+            if not raw then self:_join(gen,self:_hello()) return true end
+            terrainData[i]=raw
+        end
+    end
+    for id,blob in manifest.texts or {} do
+        if self._gen ~= gen then return false end
+        local raw=Snapshot.FetchBlob(self._net,header.snapRev,blob.first,blob.n,blob.z==1)
+        if not raw then self:_join(gen,self:_hello()) return true end
+        textData[id]=TextSync.Deserialize(id,raw)
+    end
+    if self._gen ~= gen then return false end
+    self:_clearLocal()
+    for _,item in staged do self:_placeRemote(item[1],item[2],item[3],item[4]) end
+
+    -- TerrainRegion is not serializable through SerializationService. Restore
 	-- the declared voxel box explicitly; empty chunks are represented by the
 	-- clear, so snapshots only upload non-empty chunk payloads.
 	table.clear(self._terrainShadow)
@@ -590,7 +652,7 @@ function Session._loadSnapshot(self: Session, gen: number): boolean
 		for _, coord in self._terrainChunks do
 			self._terrainShadow[coord.key] = emptyHash
 		end
-		for _, saved in manifest.terrain.chunks or {} do
+		for i, saved in manifest.terrain.chunks or {} do
 			if self._gen ~= gen then
 				return false
 			end
@@ -603,13 +665,8 @@ function Session._loadSnapshot(self: Session, gen: number): boolean
 				self:_warnOnce("terrain.snapshot.bounds", "Skipped a Terrain chunk outside the snapshot bounds")
 				continue
 			end
-			local raw = Snapshot.FetchBlob(self._net, header.snapRev, saved.first, saved.n, saved.zstd == 1)
-			if raw == nil then
-				self:_log(Strings.LogSnapshotRestarted)
-				self:_join(gen, self:_hello())
-				return true
-			end
-			TerrainSync.ApplyChunk(terrain, coord, raw)
+			local raw = terrainData[i]
+            TerrainSync.ApplyChunk(terrain, coord, raw)
 			self._terrainShadow[coord.key] = TerrainSync.Fingerprint(raw)
 		end
 	else
@@ -634,21 +691,11 @@ function Session._loadSnapshot(self: Session, gen: number): boolean
 			self:_applyProperty(inst, fix[2], { "I", fix[3] })
 		end
 	end
-	for id, blob in manifest.texts or {} do
-		if self._gen ~= gen then
-			return false
-		end
-		local raw = Snapshot.FetchBlob(self._net, header.snapRev, blob.first, blob.n, blob.z == 1)
-		if raw == nil then
-			self:_log(Strings.LogSnapshotRestarted)
-			self:_join(gen, self:_hello())
-			return true
-		end
-		local state = TextSync.Deserialize(id, raw)
-		self._texts[id] = state
-		self:_syncTextView(id)
-	end
-	self:_seedAllTexts()
+	for id,state in textData do
+        self._texts[id]=state
+        self:_syncTextView(id)
+    end
+    self:_seedAllTexts()
 	self._appliedRev = header.snapRev
 	self:_log(Strings.LogLoaded:format(reg:Count(), os.clock() - started))
 	return false
@@ -1115,12 +1162,12 @@ function Session._flushLoop(self: Session, gen: number)
 		if self._gen ~= gen then
 			break
 		end
-		if not self._flushing and os.clock() >= self._nextFlushAt then
+		if not self._blocked and not self._exclusive and not self._flushing and os.clock() >= self._nextFlushAt then
 			self._flushing = true
 			local ok, err = pcall(self._flush, self)
 			self._flushing = false
 			if not ok then
-				self:_log(Strings.LogSendError:format(tostring(err)))
+				self:_pause(Strings.LogSendError:format(tostring(err)))
 			end
 		end
 	end
@@ -1270,14 +1317,21 @@ function Session._flush(self: Session)
 	local out: Outgoing = { ops = {}, keys = {} }
 	-- Order matters: removals can mark moves dirty, additions clear the
 	-- dirt their rbxm already carries, and only then are properties taken.
-	self:_collectRemovals(out, take(self, "_removed"))
+	local deletes: Outgoing = { ops = {}, keys = {} }
+	local deleted = self:_collectRemovals(deletes, take(self, "_removed"))
 	local fresh = self:_collectAdditions(out, take(self, "_added"))
+	-- Keep old IDs reserved through stamping. A moved child must reach its
+	-- new parent before the old branch is removed on the other clients.
+	for inst in deleted do
+		if self._reg:IsRegistered(inst) then self:_forget(inst) end
+	end
 	self:_collectRecreates(out, take(self, "_recreate"), fresh)
 	self:_collectProperties(out, take(self, "_dirty"))
 	self:_collectAttributes(out, take(self, "_dirtyAttr"))
 	self:_collectTags(out, take(self, "_dirtyTags"))
 	self:_collectStagedText(out)
 	self:_collectTerrain(out, take(self, "_terrainPending"))
+	for _,op in deletes.ops do table.insert(out.ops,op) end
 	if #out.ops == 0 then
 		return
 	end
@@ -1306,11 +1360,7 @@ function Session._collectRemovals(self: Session, out: Outgoing, removed: { [Inst
 			self:_push(out, { t = "del", id = reg:IdOf(inst) })
 		end
 	end
-	for inst in deleted do
-		if reg:IsRegistered(inst) then
-			self:_forget(inst)
-		end
-	end
+	return deleted
 end
 
 -- Registers new subtrees (copies get fresh ids: Stamp sees the collision)
@@ -1319,13 +1369,14 @@ function Session._collectAdditions(self: Session, out: Outgoing, added: { [Insta
 	local reg = self._reg
 	local fresh: { [Instance]: true } = {}
 	for inst in added do
-		if inst.Parent ~= nil and reg:IsSyncable(inst) and not reg:IsRegistered(inst) then
+		if inst.Parent ~= nil and not reg:IsRegistered(inst) and reg:IsSyncable(inst) then
 			fresh[inst] = true
 		end
 	end
-	for inst in fresh do
-		reg:RegisterTree(inst)
-	end
+	-- Visit each topmost branch once, not once per descendant.
+    for inst in fresh do
+        if not (inst.Parent and fresh[inst.Parent]) then reg:RegisterTree(inst) end
+    end
 	for inst in fresh do
 		local parent = inst.Parent
 		if parent == nil or fresh[parent] or not reg:IsSyncable(inst) then
@@ -1333,10 +1384,7 @@ function Session._collectAdditions(self: Session, out: Outgoing, added: { [Insta
 		end
 		local parentId = reg:IdOf(parent)
 		if parentId then
-			Registry.Walk(inst, function(node: Instance)
-				self._dirty[node] = nil -- the rbxm carries the current state
-			end)
-			self:_pushNew(out, inst, parentId)
+			self:_pushNew(out, inst, parentId, fresh)
 		end
 	end
 	return fresh
@@ -1460,31 +1508,59 @@ end
 
 -- Ships inst's subtree as rbxm, plus the references that leave it (rbxm
 -- keeps only references inside the serialized subtree).
-function Session._pushNew(self: Session, out: Outgoing, inst: Instance, parentId: string)
-	self:_seedTextTree(inst)
-	local ok, raw = pcall(SerializationService.SerializeInstancesAsync, SerializationService, { inst })
-	if not ok then
-		self:_log(Strings.LogSerializeFailed:format(inst:GetFullName(), tostring(raw)))
-		return
-	end
-	local text, compressed = Codec.Pack(raw)
-	local reg = self._reg
+function Session._pushNew(self: Session, out: Outgoing, inst: Instance, parentId: string, fresh: {[Instance]:boolean}?)
+    -- Grouping existing items under a new folder is a MOVE. Serializing
+    -- those items again would orphan the originals on every remote client.
+    local reg = self._reg
+    local index, omit, included = {}, {}, {}
+    local function collect(node:Instance)
+        if not node.Archivable then return end
+        local id=reg:IdOf(node)
+        if not id then return end
+        if fresh and not fresh[node] then
+            omit[id]=true
+            mark(self._dirty,node,"Parent")
+            return
+        end
+        local parent = node.Parent
+        table.insert(index,{id,if parent then reg:IdOf(parent) or parentId else parentId,node.Name,node.ClassName})
+        included[node]=true
+        if fresh then self._dirty[node]=nil end
+        self:_ensureTextState(node)
+        for _,child in node:GetChildren() do collect(child) end
+    end
+    collect(inst)
+    local copy = nil
+    if next(omit) then
+        copy = inst:Clone()
+        for _,node in copy:GetDescendants() do
+            if omit[node:GetAttribute(Registry.ATTR)] then node:Destroy() end
+        end
+    end
+    local ok, raw = pcall(SerializationService.SerializeInstancesAsync, SerializationService, {copy or inst})
+    if copy then copy:Destroy() end
+    if not ok then
+        error(Strings.LogSerializeFailed:format(inst:GetFullName(), tostring(raw)),0)
+    end
+    local text, compressed = Codec.Pack(raw)
 	self:_push(out, {
-		t = "new",
+		t = "new", index = index,
 		id = reg:IdOf(inst),
 		p = parentId,
 		b = text,
 		z = if compressed then 1 else nil,
 	})
-	self:_adoptSynced(inst, parentId)
 	Registry.Walk(inst, function(node: Instance)
+        if not included[node] then return end
+        self._shadowParent[node]=node.Parent and reg:IdOf(node.Parent)
+        self:_adoptTags(node)
 		local nodeId = reg:IdOf(node)
 		if nodeId == nil then
 			return
 		end
 		Schema.ForEachRef(node, function(prop: string, target: Instance)
 			local targetId = reg:IdOf(target)
-			if targetId and target ~= inst and not target:IsDescendantOf(inst) then
+			if targetId and not included[target] then
 				self:_push(out, { t = "set", id = nodeId, k = prop, v = { "I", targetId } }, propKey(nodeId, prop))
 				setShadow(self._shadow, node, prop, target)
 			end
@@ -1492,29 +1568,41 @@ function Session._pushNew(self: Session, out: Outgoing, inst: Instance, parentId
 	end)
 end
 
--- Sends queued batches in order; a failure leaves them queued for retry.
+function Session._pause(self: Session, message: string)
+    self._blocked = true
+    self:_log(message)
+    self:_setStatus("Error",message.." / Paused. Save locally before reconnecting.")
+end
+
+-- Keep the same payload and sequence on retry, including across relay restarts.
 function Session._sendOutbox(self: Session)
-	while #self._outbox > 0 do
-		local entry = self._outbox[1]
-		local encodedOk, body = pcall(Net.ToJson, entry.ops)
-		if not encodedOk then
-			self:_log(Strings.LogBatchDropped:format(tostring(body)))
-			table.remove(self._outbox, 1)
-			self:_releaseKeys(entry.keys, nil)
-			continue
-		end
-		local ok, reply, status = self._net:Json("POST", "/ops?client=" .. self._clientId, body)
-		if not ok then
-			if status == 409 then
-				self:_rehello()
-			end
-			self._nextFlushAt = os.clock() + SEND_RETRY_DELAY
-			self:_log(Strings.LogSendRetry:format(status))
-			return
-		end
-		table.remove(self._outbox, 1)
-		self:_releaseKeys(entry.keys, reply.rev)
-	end
+    local gen=self._gen
+    while #self._outbox>0 and not self._blocked do
+        local entry=self._outbox[1]
+        if not entry.seq then
+            self._seq+=1
+            entry.seq=self._seq
+            entry.body=Net.ToJson(entry.ops)
+        end
+        local url=("/ops?client=%d&seq=%d"):format(self._clientId,entry.seq)
+        local ok,reply,status=self._net:Json("POST",url,entry.body)
+        if self._gen~=gen then return end
+        if not ok then
+            if status==409 then
+                self:_rehello()
+            elseif status>=400 and status<500 and status~=429 then
+                self:_pause(tostring(reply))
+                return
+            end
+            self._nextFlushAt=os.clock()+SEND_RETRY_DELAY
+            self:_log(Strings.LogSendRetry:format(status))
+            self:_setStatus("Error",Strings.StatusReconnecting)
+            return
+        end
+        table.remove(self._outbox,1)
+        self:_releaseKeys(entry.keys,reply.rev)
+        if self._status=="Error" and not self._blocked then self:_showLive() end
+    end
 end
 
 function Session._releaseKeys(self: Session, keys: { string }, rev: number?)
@@ -1552,11 +1640,13 @@ function Session._pollLoop(self: Session, gen: number)
 			"GET",
 			("/poll?client=%d&since=%d&wait=%d"):format(self._clientId, self._appliedRev, POLL_WAIT)
 		)
-		if self._gen ~= gen then
-			return
-		end
-		if not ok then
-			failures += 1
+		if self._gen ~= gen or self._blocked then return end
+        if not ok and (status==401 or status==403 or status==412) then
+            self:_pause(tostring(reply))
+            return
+        end
+        if not ok then
+            failures += 1
 			if status == 409 then
 				local hello = self:_rehello()
 				if hello and hello.rev < self._appliedRev then
@@ -1634,7 +1724,7 @@ function Session._pollLoop(self: Session, gen: number)
 			self:_log(Strings.LogRestored)
 			self._status = "Live"
 		end
-		if self._status == "Live" then
+		if self._status == "Live" and not self._blocked then
 			self:_showLive()
 		end
 		if poll.want == true then
@@ -1686,8 +1776,9 @@ function Session._resync(self: Session, gen: number, reason: string)
 		self:_run(gen, true)
 	end)
 	if not ok and self._gen == gen then
-		self:_setStatus("Error", tostring(err))
+		self:_bye()
 		self:_teardown()
+		self:_setStatus("Error", tostring(err))
 	end
 end
 
@@ -1905,7 +1996,7 @@ function Session._hasUnsentChanges(self: Session): boolean
 		or next(self._dirtyAttr) ~= nil
 		or next(self._dirtyTags) ~= nil
 		or next(self._added) ~= nil
-		or next(self._removed) ~= nil
+		or next(self._removed) ~= nil or next(self._recreate) ~= nil
 		or #self._textStaged.ops > 0
 		or next(self._terrainPending) ~= nil
 		or next(self._keyInflight) ~= nil
@@ -1914,9 +2005,7 @@ end
 -- Waits until nothing local is unsent, then uploads at the applied rev, so
 -- the snapshot equals the server's state at exactly that rev.
 function Session._compact(self: Session, gen: number)
-	if self._snapshotting then
-		return
-	end
+	if self._snapshotting or self._role ~= "Owner" then return end
 	local deadline = os.clock() + COMPACT_QUIET_LIMIT
 	while self._gen == gen and self:_hasUnsentChanges() do
 		if os.clock() > deadline then
@@ -1966,14 +2055,28 @@ function Session._buildAndSendSnapshot(self: Session, gen: number, base: number,
 		end
 	end
 	local manifest, groups = Snapshot.Plan(self._reg, self._resolver, self._terrainBounds)
-	local textStates = self:_serializeTextStates()
+	local index = {}
+    for _,g in groups do
+        for _,inst in g.list do
+            Registry.Walk(inst,function(d)
+                local parent = d.Parent
+                local id = self._reg:IdOf(d)
+                if parent and id then table.insert(index,{id,self._reg:IdOf(parent) or g.root,d.Name,d.ClassName}) end
+            end)
+        end
+    end
+    manifest.index,manifest.rules=index,self._rules
+    local textStates = self:_serializeTextStates()
 	local parts, terrainHashes = Snapshot.Pack(manifest, groups, cancelled, function(inst: Instance, reason: string)
-		self:_log(Strings.LogSnapshotSkipped:format(inst:GetFullName(), reason))
+		error(Strings.LogSnapshotSkipped:format(inst:GetFullName(), reason),0)
 	end, progress, textStates)
 	if parts == nil then
 		return
 	end
-	local result = Snapshot.Upload(self._net, self._clientId, base, manifest, parts, cancelled, progress)
+	if self:_hasUnsentChanges() or self._appliedRev~=base then
+        error("Edits during snapshot. Wait for sync and try again.",0)
+    end
+    local result = Snapshot.Upload(self._net, self._clientId, base, manifest, parts, cancelled, progress)
 	if result == "current" then
 		self:_log(Strings.LogSnapshotCurrent)
 	elseif result == "sent" then
@@ -1985,6 +2088,35 @@ function Session._buildAndSendSnapshot(self: Session, gen: number, base: number,
 		end
 		self:_log(Strings.LogSnapshotDone:format(base, self._reg:Count(), bytes / 1048576, os.clock() - started))
 	end
+end
+
+function Session.Configure(self: Session, rules:string)
+    self._rules=self._reg:Configure(rules)
+end
+
+function Session.Control(self: Session, action:string, data:any): (boolean,any)
+    if self._clientId==0 then return false,"Connect first" end
+    local id = self._clientId
+    local path="/"..action.."?client="..id
+    if action=="history" then
+        if data.before then path ..= "&before="..tostring(data.before) end
+        return self._net:Json("GET",path)
+    end
+    if action=="lock" then
+        data.id=self._reg:IdOf(data.object)
+        data.object=nil
+        if not data.id then return false,"Select a synced object first" end
+    end
+    if action=="restore" then
+        if self._exclusive or self._snapshotting or self:_hasUnsentChanges() or self._blocked then
+            return false,"Wait for sync before restoring"
+        end
+        self._exclusive=true
+    end
+    local ok,reply=self._net:Json("POST",path,Net.ToJson(data))
+    self._exclusive=false
+    if action=="restore" and ok then self:Stop() end
+    return ok,reply
 end
 
 return Session

@@ -11,7 +11,7 @@
 return {
 	-- Toolbar & widget
 	ToolbarTooltip = "Collaborate in this place through your own server",
-	WidgetTitle = "Uncreate",
+	WidgetTitle = "Uncreate+",
 	FieldServer = "Server",
 	FieldServerHint = "1.2.3.4:7878",
 	FieldKey = "Key",
@@ -52,7 +52,7 @@ return {
 
 	-- Errors (raised, shown in the status line)
 	ErrNoAnswer = "server %s did not answer: %s", -- address, reason
-	ErrProtocol = "this server speaks a different protocol version; update Uncreate",
+	ErrProtocol = "this server speaks a different protocol version; use the matching Uncreate+ server",
 	ErrManifest = "could not get the snapshot: %s", -- reason
 	ErrChunk = "snapshot part %d failed to download (HTTP %d)", -- index, status
 	ErrSnapshotRefused = "the server refused the snapshot: %s", -- reason

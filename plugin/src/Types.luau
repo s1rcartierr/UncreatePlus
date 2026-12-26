@@ -18,6 +18,7 @@
 ]]
 
 export type Op = {
+	index: {{string}}?,
 	t: string,
 	id: string?,
 	p: string?,
@@ -47,12 +48,14 @@ export type Batch = {
 }
 
 export type Peer = {
+	role: string?,
 	id: number,
 	name: string,
 	cam: { number }?, -- camera {x, y, z, lookX, lookY, lookZ}; absent until known
 }
 
 export type Hello = {
+	role:string, epoch:string, rules:string, count:number,
 	proto: number,
 	client: number,
 	rev: number,
@@ -102,6 +105,7 @@ export type TerrainInfo = {
 export type RefFix = { string } -- { instanceId, property, targetId }
 
 export type Manifest = {
+	index: {{string}}?, rules:string?,
 	v: number,
 	roots: { [string]: { [string]: any } }, -- rootId -> property -> encoded value
 	chunks: { ChunkInfo }, -- serialized instance trees

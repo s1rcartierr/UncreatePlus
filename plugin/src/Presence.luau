@@ -117,7 +117,7 @@ function Presence.Start(self: Presence)
 	self._gen += 1
 	local gen = self._gen
 	local folder = Instance.new("Folder")
-	folder.Name = "UncreatePresence"
+	folder.Name = "UncreatePlusPresence"
 	folder.Archivable = false
 	folder.Parent = CoreGui
 	self._folder = folder
