@@ -505,7 +505,7 @@ check(serverRev() == revBeforeC, "joining sends nothing (no tag or property echo
 A.session:UploadSnapshot()
 check(waitUntil(function()
 	for _, line in A.logs do
-		if string.find(line, "Snapshot @", 1, true) then
+		if string.find(line, "Snapshot @" .. revBeforeC .. " ", 1, true) then
 			return true
 		end
 	end
@@ -526,7 +526,12 @@ check(finalMaterial == mock.Enum.Material.Grass and finalSolid == 1 and finalLiq
 	and emptyMaterial == mock.Enum.Material.Air and emptySolid == 0 and emptyLiquid == 0,
 	"compacted Terrain snapshot restores occupied and empty voxels")
 converge(gameC, gameD, "all four places agree")
-check(A.peers ~= nil and #A.peers == 4, "presence lists 4 people")
+check(waitUntil(function()
+	if A.peers == nil or #A.peers ~= 4 then return false end
+	local names = {}
+	for _,peer in A.peers do names[peer.name] = true end
+	return names.Alice and names.Bob and names.Chi and names.Dan
+end, 6), "presence lists 4 people")
 
 -------------------------------------------------------------------------------
 print("9. starting a play test clears local documents and remote presence")
