@@ -27,8 +27,8 @@ Captured in Studio with sample profiles and activity.
 
 | Download | Who needs it | What's inside |
 | --- | --- | --- |
-| `UncreatePlus-Windows.zip` | Host | Launcher, Windows server and Studio plugin |
-| `UncreatePlus-Friend.zip` | Collaborator | Studio plugin and setup guide |
+| [UncreatePlus-Windows.zip](https://github.com/s1rcartierr/UncreatePlus/releases/latest/download/UncreatePlus-Windows.zip) | Host | Launcher, Windows server and Studio plugin |
+| [UncreatePlus-Friend.zip](https://github.com/s1rcartierr/UncreatePlus/releases/latest/download/UncreatePlus-Friend.zip) | Collaborator | Studio plugin and setup guide |
 
 Use the archives attached to a release, or [build them locally](#build-and-test). GitHub's **Download ZIP** contains the source tree.
 

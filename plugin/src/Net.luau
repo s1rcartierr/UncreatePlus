@@ -46,6 +46,15 @@ function Net.new(baseUrl: string, key: string): Net
 	return setmetatable({ _sid = HttpService:GenerateGUID(false), _epoch = "", _client = 0, _base = normalizeBase(baseUrl), _key = key, _sent = {} }, Net)
 end
 
+-- A full reload gets its own identity without resetting the project
+-- guard or the shared per-minute HTTP budget. Simple retries keep theirs.
+function Net.ForRejoin(self: Net): Net
+	local nextNet = table.clone(self)
+	nextNet._sid = HttpService:GenerateGUID(false)
+	nextNet._client = 0
+	return nextNet
+end
+
 function Net.Base(self: Net): string
 	return self._base
 end

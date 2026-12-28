@@ -495,14 +495,42 @@ print("8. late joiner, then compaction, then another joiner")
 task.wait(0.5)
 local revBeforeC = serverRev()
 local gameC = mock.newGame("C")
+-- Studio's Changed("Source") can run while UpdateSourceAsync still yields
+-- and GetEditorSource still exposes the previous revision.
+local editorC = gameC:GetService("ScriptEditorService")
+local readC, updateC = editorC.GetEditorSource, editorC.UpdateSourceAsync
+local stale, writes = {}, 0
+function editorC:GetEditorSource(inst)
+	return stale[inst] or readC(self,inst)
+end
+function editorC:UpdateSourceAsync(inst,fn)
+	if inst.Name=="Main" then writes+=1 end
+	stale[inst]=inst.Source
+	updateC(self,inst,fn)
+	task.wait(.025)
+	stale[inst]=nil
+end
+local expectedMain = scriptA.Source
 local C = connect(gameC, "Chi")
 check(waitUntil(function()
 	return C.status == "Live"
 end, 15), "C is live")
+check(gameC:GetService("ServerScriptService").Main.Source==expectedMain,
+	"Live means the final script revision is already installed")
+check(writes==1,"catch-up writes only the final version of Main")
 converge(gameA, gameC, "late joiner C matches A (snapshot + log replay)")
 task.wait(1)
 check(serverRev() == revBeforeC, "joining sends nothing (no tag or property echoes)")
-A.session:UploadSnapshot()
+check(scriptA.Source==expectedMain and scriptB.Source==expectedMain,
+	"stale editor events on join cannot roll back other clients")
+local runs = 0
+local compact = A.session._compact
+A.session._compact = function(self, gen)
+	runs += 1
+	task.wait(.05)
+	compact(self, gen)
+end
+for _ = 1, 15 do A.session:UploadSnapshot() end
 check(waitUntil(function()
 	for _, line in A.logs do
 		if string.find(line, "Snapshot @" .. revBeforeC .. " ", 1, true) then
@@ -511,6 +539,8 @@ check(waitUntil(function()
 	end
 	return false
 end, 10), "A uploaded a compacted snapshot")
+check(runs == 1, "overlapping snapshot requests were coalesced")
+A.session._compact = nil
 mapB.P13.Name = "AfterSnapshot"
 converge(gameA, gameB, "edits continue after compaction")
 local gameD = mock.newGame("D")
@@ -534,6 +564,54 @@ check(waitUntil(function()
 end, 6), "presence lists 4 people")
 
 -------------------------------------------------------------------------------
+print("8b. snapshot cancellation and clean reconnect")
+do
+	local before = serverRev()
+	gameD:GetService("Workspace").Map.P5.Name = "CommittedByDan"
+	check(waitUntil(function()
+		return serverRev() > before and not D.session:_hasUnsentChanges() and gameA:GetService("Workspace").Map:FindFirstChild("CommittedByDan") ~= nil
+	end, 5), "rejoining peer's own change was committed")
+	local oldGen = D.session._gen
+	local netD = D.session._net
+	local manifests = 0
+	local request = netD.Request
+	netD.Request = function(self, method, path, body)
+		if string.find(path, "/snap/manifest", 1, true) then manifests += 1 end
+		if manifests == 1 and string.find(path, "/snap/chunk", 1, true) then
+			return false, 409, "Snapshot changed"
+		end
+		return request(self, method, path, body)
+	end
+	D.session:_resync(oldGen, "simulated snapshot race")
+	D.session._net.Request = nil
+	check(D.status == "Live" and D.session._gen ~= oldGen and manifests == 2,
+		"one staging retry, old loops retired, peer still live")
+	check(gameD:GetService("Workspace").Map:FindFirstChild("CommittedByDan") ~= nil,
+		"full reconnect replays own acknowledged edits after snapshot")
+	converge(gameA, gameD, "clean reconnect matches current scripts and objects")
+
+	local probe = connect(mock.newGame("Probe"), "Probe")
+	check(waitUntil(function() return probe.status == "Live" end, 10), "snapshot probe is live")
+	local uploads = 0
+	local netProbe = probe.session._net
+	local call = netProbe.Json
+	netProbe.Json = function(self, method, path, body)
+		if string.find(path, "/snap/begin", 1, true) then uploads += 1 end
+		return call(self, method, path, body)
+	end
+	local encode = probe.session._buildAndSendSnapshot
+	probe.session._buildAndSendSnapshot = function(self, ...)
+		task.wait(.15)
+		encode(self, ...)
+	end
+	probe.session:UploadSnapshot()
+	check(waitUntil(function() return probe.session._snapshotting end, 2), "snapshot started")
+	probe.session:Stop()
+	task.wait(.3)
+	check(uploads == 0 and not probe.session._snapshotting and probe.session._compactGen == nil,
+		"stop during snapshot leaves no upload or busy flag")
+end
+
 print("9. starting a play test clears local documents and remote presence")
 gameA:GetService("RunService")._isEdit = false
 check(waitUntil(function()

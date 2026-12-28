@@ -184,4 +184,33 @@ do
 		"trailing empty line is indexed correctly")
 end
 
+-- A large snapshot can yield without dropping hidden anchors or
+-- accepting a mixed revision if another edit arrives between frames.
+do
+	local value = string.rep("é👁abc", 5000)
+	local ticks = 0
+	local function checkpoint() ticks += 1 end
+	local state = TextSync.New("big", value, checkpoint)
+	assert(ticks > 5)
+	local peer = TextSync.New("big", value)
+	local update = TextSync.ReplaceRange(peer, 2, 2, "X", 9, 1)
+	assert(update and TextSync.ReplaceRange(state, 0, 2, "", 7, 1))
+	ticks = 0
+	local bytes = TextSync.Serialize(state, checkpoint)
+	assert(ticks > 10, "serialization never shared its work")
+	ticks = 0
+	local restored = TextSync.Deserialize("big", bytes, checkpoint)
+	assert(ticks > 10 and buffer.tostring(TextSync.Serialize(restored)) == buffer.tostring(bytes))
+	assert(TextSync.Apply(restored, update))
+	equal(TextSync.GetText(restored), "X"..value:sub(3), "late insert after hidden anchor")
+	local ok = pcall(TextSync.Serialize, state, function()
+		assert(TextSync.ReplaceRange(state, 0, 0, "edit", 9, 2))
+	end)
+	assert(not ok, "must abort an edited snapshot")
+	local bad = TextSync.Serialize(TextSync.New("test", "abc"))
+	buffer.writeu32(bad, 9 + 12, 3)
+	assert(not pcall(TextSync.Deserialize, "test", bad), "cycle must be rejected")
+	assert(buffer.len(TextSync.Serialize(TextSync.New("empty", ""))) == 9)
+end
+
 print("TEXT SYNC TESTS PASSED")

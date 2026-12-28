@@ -57,6 +57,7 @@ local SKIP_ANY: { string } = {
 -- (Moving a part fires CFrame, Position, Orientation and Rotation; only
 -- CFrame travels.)
 local SKIP_BY_CLASS: { [string]: { string } } = {
+	InputAction = { "PreferredBinding" }, -- local device state, never a project edit
 	BasePart = { "Position", "Orientation", "Rotation" },
 	Attachment = { "Position", "Orientation", "Axis", "SecondaryAxis" },
 }

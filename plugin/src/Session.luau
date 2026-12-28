@@ -141,6 +141,7 @@ export type Session = typeof(setmetatable(
 		_documents: { [string]: ScriptDocument },
 		_textExpected: { [string]: string },
 		_textViewDirty: { [string]: true },
+		_joining: boolean,
 		_lastPeers: { Types.Peer },
 		_resolver: Codec.Resolver,
 		_gen: number, -- bumped by Start/Stop; loops of an older generation exit
@@ -173,6 +174,7 @@ export type Session = typeof(setmetatable(
 		_warned: { [string]: true },
 		_flushing: boolean,
 		_snapshotting: boolean,
+		_compactGen: number?,
 		_helloBusy: boolean,
 		_nextFlushAt: number,
 	},
@@ -214,6 +216,7 @@ function Session.new(url: string, key: string, name: string, callbacks: Callback
 		_documents = {},
 		_textExpected = {},
 		_textViewDirty = {},
+		_joining = false,
 		_lastPeers = {},
 		_resolver = {
 			IdOf = function(inst: Instance): string?
@@ -394,6 +397,7 @@ function Session._bye(self: Session)
 end
 
 function Session._teardown(self: Session)
+	self._joining = false
 	for _, conn in self._hooks do
 		conn:Disconnect()
 	end
@@ -434,6 +438,7 @@ function Session._teardown(self: Session)
 	self._terrainNeedsFullUpdate = false
 	self._flushing = false
 	self._snapshotting = false
+	self._compactGen = nil
 end
 
 -- Connect: host or join -------------------------------------------------------------------
@@ -537,11 +542,22 @@ end
 -- Replaces this place's content with the server's project.
 function Session._join(self: Session, gen: number, hello: Types.Hello)
 	self:_setStatus("Loading", Strings.StatusDownloading)
+	-- Registry connects Changed during adoption, before _hook. Keep those
+	-- callbacks read-only until snapshot AND outstanding revisions are applied.
+	self._joining = true
 	if hello.hasSnap then
-		local restarted = self:_loadSnapshot(gen)
-		if restarted or self._gen ~= gen then
-			return
+		-- Let abandoned staging tables be collected before retrying. Do
+		-- not nest joins or register a new peer on each snapshot race.
+		local retries = 0
+		while self:_loadSnapshot(gen, hello.rev) do
+			retries += 1
+			if retries > 4 then error("Snapshot keeps changing. Please reconnect.", 0) end
+			if self._gen ~= gen then return end
+			self:_log(Strings.LogSnapshotRestarted)
+			task.wait()
+			if self._gen ~= gen then return end
 		end
+		if self._gen ~= gen then return end
 	else
 		self._appliedRev = hello.logStart -- only imports so far; the poll replays them
 		local bounds = TerrainSync.ParseBounds(self._terrainBoundsInput)
@@ -550,9 +566,36 @@ function Session._join(self: Session, gen: number, hello: Types.Hello)
 		self._terrainNeedsFullUpdate = true
 		table.clear(self._terrainShadow)
 	end
+	self:_flushTextViews()
+	if self._gen ~= gen then return end
 	-- The load must not be one Ctrl+Z away from being undone (and synced).
 	ChangeHistoryService:ResetWaypoints()
 	self:_hook()
+	self._joining = false
+end
+
+-- Stage missed batches before replacing anything locally. Bound the wait
+-- to the hello watermark even if the owner keeps working during download.
+function Session._joinBatches(self: Session, gen: number, since: number, target: number): { Batch }?
+	local batches: { Batch } = {}
+	while since < target do
+		local ok, reply = self._net:Json("GET",
+			("/poll?client=%d&since=%d&wait=0"):format(self._clientId, since))
+		if self._gen ~= gen then return nil end
+		if not ok then error("Could not load project history: "..tostring(reply), 0) end
+		local page: Types.PollReply = reply
+		if page.resync then return nil end
+		local upto = page.upto
+		assert(upto and upto > since and type(page.b) == "table", "Incomplete project history")
+		for _,batch in page.b do
+			assert(batch.r > since and batch.r <= upto, "Invalid revision order")
+			if batch.r > target then break end
+			table.insert(batches, batch)
+			since = batch.r
+		end
+		since = upto
+	end
+	return batches
 end
 
 -- Destroys every synced child of every root.
@@ -565,10 +608,27 @@ function Session._clearLocal(self: Session)
 	end
 end
 
+-- Bound Lua work between frames for both the owner and late joiners.
+local function snapshotBudget(self: Session, gen: number, base: number?): () -> ()
+	local deadline = os.clock() + 0.006
+	return function()
+		if os.clock() >= deadline then
+			task.wait()
+			deadline = os.clock() + 0.006
+		end
+		if self._gen ~= gen then error("Snapshot cancelled", 0) end
+		if base and (self._blocked or self._appliedRev ~= base) then
+			error("Project changed during snapshot. Wait for sync and try again.", 0)
+		end
+	end
+end
+
 -- Downloads and places the snapshot. Returns true when a newer snapshot
--- replaced it mid-download and the join was restarted from scratch.
-function Session._loadSnapshot(self: Session, gen: number): boolean
+-- replaced it mid-download and the caller should retry from scratch.
+function Session._loadSnapshot(self: Session, gen: number, target: number): boolean
+	local checkpoint = snapshotBudget(self, gen, nil)
 	local header = Snapshot.FetchHeader(self._net)
+	checkpoint()
 	local manifest = header.manifest
 	local reg = self._reg
 	local started = os.clock()
@@ -585,8 +645,6 @@ function Session._loadSnapshot(self: Session, gen: number): boolean
 		end
 		local raw = Snapshot.FetchChunk(self._net, header.snapRev, chunk)
 		if raw == nil then
-			self:_log(Strings.LogSnapshotRestarted)
-			self:_join(gen, self:_hello())
 			return true
 		end
 		local rootId = chunk.root
@@ -596,6 +654,7 @@ function Session._loadSnapshot(self: Session, gen: number): boolean
 			for _, inst in SerializationService:DeserializeInstancesAsync(raw) do
 				assert(not reg:IsExcludedTopLevel(inst,root),"Snapshot overlaps a local exclusion")
                 Registry.Walk(inst,function(obj)
+                    checkpoint()
                     local id = obj:GetAttribute(Registry.ATTR)
                     if id then
                         assert(not seen[id] and not reg:IsRoot(obj) and id:sub(1,1)~="@", "Conflicting IDs in snapshot. Local place kept.")
@@ -614,19 +673,23 @@ function Session._loadSnapshot(self: Session, gen: number): boolean
         for i,saved in manifest.terrain.chunks or {} do
             if self._gen ~= gen then return false end
             local raw = Snapshot.FetchBlob(self._net, header.snapRev, saved.first, saved.n, saved.zstd == 1)
-            if not raw then self:_join(gen,self:_hello()) return true end
+            if not raw then return true end
             terrainData[i]=raw
         end
     end
     for id,blob in manifest.texts or {} do
         if self._gen ~= gen then return false end
         local raw=Snapshot.FetchBlob(self._net,header.snapRev,blob.first,blob.n,blob.z==1)
-        if not raw then self:_join(gen,self:_hello()) return true end
-        textData[id]=TextSync.Deserialize(id,raw)
+        if not raw then return true end
+        checkpoint()
+        textData[id]=TextSync.Deserialize(id,raw,checkpoint)
     end
     if self._gen ~= gen then return false end
+	local batches = self:_joinBatches(gen, header.snapRev, target)
+	if self._gen ~= gen then return false end
+	if not batches then return true end
     self:_clearLocal()
-    for _,item in staged do self:_placeRemote(item[1],item[2],item[3],item[4]) end
+    for _,item in staged do self:_placeRemote(item[1],item[2],item[3],item[4],true) end
 
     -- TerrainRegion is not serializable through SerializationService. Restore
 	-- the declared voxel box explicitly; empty chunks are represented by the
@@ -693,10 +756,16 @@ function Session._loadSnapshot(self: Session, gen: number): boolean
 	end
 	for id,state in textData do
         self._texts[id]=state
-        self:_syncTextView(id)
+		self._textViewDirty[id] = true
     end
-    self:_seedAllTexts()
+    self:_seedAllTexts(checkpoint)
 	self._appliedRev = header.snapRev
+	for _,batch in batches do
+		if self._gen ~= gen then return false end
+		local ok, err = self:_applyBatch(batch)
+		if not ok then error("History replay failed: "..tostring(err),0) end
+	end
+	self._appliedRev = math.max(self._appliedRev, target)
 	self:_log(Strings.LogLoaded:format(reg:Count(), os.clock() - started))
 	return false
 end
@@ -708,7 +777,8 @@ function Session._placeRemote(
 	inst: Instance,
 	parent: Instance,
 	parentId: string,
-	nextId: Registry.IdSource
+	nextId: Registry.IdSource,
+	deferSeed: boolean?
 )
 	self._reg:AdoptTree(inst, nextId)
 	self:_adoptSynced(inst, parentId)
@@ -718,14 +788,15 @@ function Session._placeRemote(
 	if not ok then
 		self:_log(Strings.LogSkipped:format(inst.Name, tostring(err)))
 		self:_forget(inst)
-	else
+	elseif not deferSeed then
+		-- A staged join installs the decoded history before seeding missing scripts.
 		self:_seedTextTree(inst)
 	end
 end
 
 -- Collaborative source state -------------------------------------------------------------
 
-function Session._ensureTextState(self: Session, inst: Instance): TextSync.State?
+function Session._ensureTextState(self: Session, inst: Instance, checkpoint: (() -> ())?): TextSync.State?
 	if not inst:IsA("LuaSourceContainer") then
 		return nil
 	end
@@ -739,7 +810,12 @@ function Session._ensureTextState(self: Session, inst: Instance): TextSync.State
 		if not ok or type(source) ~= "string" then
 			return nil
 		end
-		local createOk, created = pcall(TextSync.New, id, source)
+		local createOk, created = pcall(TextSync.New, id, source, checkpoint)
+		if checkpoint then
+			checkpoint()
+			if self._texts[id] then return self._texts[id] end
+			if self._reg:IdOf(inst) ~= id then error("Script removed during snapshot", 0) end
+		end
 		if not createOk then
 			self:_warnOnce(
 				"text.seed." .. inst.ClassName,
@@ -761,13 +837,14 @@ function Session._seedTextTree(self: Session, top: Instance)
 	end)
 end
 
-function Session._seedAllTexts(self: Session)
+function Session._seedAllTexts(self: Session, checkpoint: () -> ())
 	for _, rootId in self._reg:RootIds() do
 		local root = self._reg:Root(rootId)
 		if root then
 			Registry.Walk(root, function(node: Instance)
+				checkpoint()
 				if self._reg:IsRegistered(node) and node:IsA("LuaSourceContainer") then
-					self:_ensureTextState(node)
+					self:_ensureTextState(node, checkpoint)
 				end
 			end)
 		end
@@ -775,6 +852,7 @@ function Session._seedAllTexts(self: Session)
 end
 
 function Session._captureText(self: Session, inst: Instance, text: string, changes: any?)
+	if self._joining then return end
 	if not inst:IsA("LuaSourceContainer") or not self._reg:IsRegistered(inst) or self._clientId == 0 then
 		return
 	end
@@ -801,6 +879,12 @@ function Session._captureSource(self: Session, inst: Instance)
 	if not inst:IsA("LuaSourceContainer") then
 		return
 	end
+	-- A deferred Source signal can run before GetEditorSource catches up
+	-- to UpdateSourceAsync. Never turn that stale read into a CRDT edit.
+	local id = self._reg:IdOf(inst)
+	if not id or self._documents[id] then return end
+	local expected = self._textExpected[id]
+	if expected and (inst :: LuaSourceContainer).Source == expected then return end
 	local ok, source = pcall(readSource, inst)
 	if ok and type(source) == "string" then
 		self:_captureText(inst, source, nil)
@@ -1035,6 +1119,7 @@ end
 -- Hot path: Studio fires Changed many times per frame while dragging, so
 -- the cheapest exits come first.
 function Session._onProp(self: Session, inst: Instance, prop: string)
+	if self._joining then return end
 	if isMarked(self._dirty, inst, prop) or Schema.SkipSet(inst)[prop] then
 		return
 	end
@@ -1073,6 +1158,7 @@ function Session._onProp(self: Session, inst: Instance, prop: string)
 end
 
 function Session._onAttr(self: Session, inst: Instance, attr: string)
+	if self._joining then return end
 	if self._reg:IdOf(inst) == nil then
 		return
 	end
@@ -1165,6 +1251,7 @@ function Session._flushLoop(self: Session, gen: number)
 		if not self._blocked and not self._exclusive and not self._flushing and os.clock() >= self._nextFlushAt then
 			self._flushing = true
 			local ok, err = pcall(self._flush, self)
+			if self._gen ~= gen then return end
 			self._flushing = false
 			if not ok then
 				self:_pause(Strings.LogSendError:format(tostring(err)))
@@ -1767,11 +1854,21 @@ function Session._resync(self: Session, gen: number, reason: string)
 		self:_setStatus("Error", Strings.StatusResyncPending)
 		return
 	end
+	-- A full reload must replay our own acknowledged changes too. The
+	-- relay excludes the caller's author ID from /poll, so join as a new
+	-- reader. A late /bye still belongs to the old connection.
 	self:_bye()
 	self:_teardown()
 	if self._gen ~= gen then
 		return
 	end
+	-- Retire the old flush loop and any yielded snapshot before reconnecting.
+	self._gen += 1
+	gen = self._gen
+	self._net = self._net:ForRejoin()
+	self._presence._net = self._net
+	self._seq = 0
+	self._textSequence = 1
 	local ok, err = pcall(function()
 		self:_run(gen, true)
 	end)
@@ -1851,9 +1948,11 @@ function Session._applyBatch(self: Session, batch: Batch): (boolean, string?)
 			return false, tostring(err)
 		end
 	end
-	local viewOk, viewError = pcall(self._flushTextViews, self)
-	if not viewOk then
-		return false, tostring(viewError)
+	if not self._joining then
+		local viewOk, viewError = pcall(self._flushTextViews, self)
+		if not viewOk then
+			return false, tostring(viewError)
+		end
 	end
 	self._appliedRev = batch.r
 	return true, nil
@@ -1948,7 +2047,9 @@ function Session._applyProperty(self: Session, inst: Instance, prop: string, enc
 					)
 				end
 			end
-			self:_writeSource(inst, value)
+			if not id or not self._textViewDirty[id] then
+				self:_writeSource(inst, value)
+			end
 		end
 		return
 	end
@@ -1980,8 +2081,13 @@ end
 -- Snapshot upload --------------------------------------------------------------------------------
 
 function Session._spawnCompact(self: Session, gen: number)
+	-- Reserve before spawning, including the wait for outstanding edits.
+	if self._gen ~= gen or self._snapshotting or self._compactGen == gen or self._role ~= "Owner" then return end
+	self._compactGen = gen
 	task.spawn(function()
 		local ok, err = pcall(self._compact, self, gen)
+		if self._gen ~= gen then return end
+		self._compactGen = nil
 		if not ok then
 			self:_log(Strings.LogSnapshotFailed:format(tostring(err)))
 		end
@@ -2013,7 +2119,7 @@ function Session._compact(self: Session, gen: number)
 		end
 		task.wait(0.5)
 	end
-	if self._gen == gen then
+	if self._gen == gen and not self._snapshotting and not self._blocked and not self._exclusive then
 		self:_uploadSnapshot(gen, self._appliedRev, false)
 	end
 end
@@ -2026,20 +2132,12 @@ function Session._uploadSnapshot(self: Session, gen: number, base: number, verbo
 	local ok, err = pcall(function()
 		self:_buildAndSendSnapshot(gen, base, verbose)
 	end)
+	if self._gen ~= gen then return end
 	self._terrainPaused = false
 	self._snapshotting = false
 	if not ok then
 		error(err, 0)
 	end
-end
-
-function Session._serializeTextStates(self: Session): { [string]: buffer }
-	self:_seedAllTexts()
-	local states: { [string]: buffer } = {}
-	for id, state in self._texts do
-		states[id] = TextSync.Serialize(state)
-	end
-	return states
 end
 
 function Session._buildAndSendSnapshot(self: Session, gen: number, base: number, verbose: boolean)
@@ -2054,29 +2152,42 @@ function Session._buildAndSendSnapshot(self: Session, gen: number, base: number,
 			self:_setStatus("Loading", text:format(done, total))
 		end
 	end
-	local manifest, groups = Snapshot.Plan(self._reg, self._resolver, self._terrainBounds)
+	local checkpoint = snapshotBudget(self, gen, base)
+	local manifest, groups = Snapshot.Plan(self._reg, self._resolver, self._terrainBounds, checkpoint)
 	local index = {}
-    for _,g in groups do
-        for _,inst in g.list do
-            Registry.Walk(inst,function(d)
-                local parent = d.Parent
-                local id = self._reg:IdOf(d)
-                if parent and id then table.insert(index,{id,self._reg:IdOf(parent) or g.root,d.Name,d.ClassName}) end
-            end)
-        end
-    end
-    manifest.index,manifest.rules=index,self._rules
-    local textStates = self:_serializeTextStates()
-	local parts, terrainHashes = Snapshot.Pack(manifest, groups, cancelled, function(inst: Instance, reason: string)
-		error(Strings.LogSnapshotSkipped:format(inst:GetFullName(), reason),0)
-	end, progress, textStates)
+	-- Index and seed in one walk. Drop stale entries no longer in the tree.
+	local textStates: { [string]: TextSync.State } = {}
+	for _, group in groups do
+		for _, inst in group.list do
+			Registry.Walk(inst, function(node)
+				checkpoint()
+				local parent, id = node.Parent, self._reg:IdOf(node)
+				if parent and id then
+					table.insert(index, { id, self._reg:IdOf(parent) or group.root, node.Name, node.ClassName })
+					if node:IsA("LuaSourceContainer") then
+						local state = self:_ensureTextState(node, checkpoint)
+						if state then textStates[id] = state end
+					end
+				end
+			end)
+		end
+	end
+	manifest.index, manifest.rules = index, self._rules
+	local parts, terrainHashes = Snapshot.Pack(manifest, groups, function()
+		checkpoint()
+		return cancelled()
+	end, function(inst: Instance, reason: string)
+		error(Strings.LogSnapshotSkipped:format(inst:GetFullName(), reason), 0)
+	end, progress, textStates, checkpoint)
+	checkpoint()
 	if parts == nil then
 		return
 	end
-	if self:_hasUnsentChanges() or self._appliedRev~=base then
-        error("Edits during snapshot. Wait for sync and try again.",0)
-    end
+	if self:_hasUnsentChanges() or self._appliedRev ~= base then
+		error("Edits during snapshot. Wait for sync and try again.", 0)
+	end
     local result = Snapshot.Upload(self._net, self._clientId, base, manifest, parts, cancelled, progress)
+	if cancelled() then return end
 	if result == "current" then
 		self:_log(Strings.LogSnapshotCurrent)
 	elseif result == "sent" then

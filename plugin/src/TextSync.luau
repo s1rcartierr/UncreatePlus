@@ -42,6 +42,7 @@ export type State = {
 	nodeCount: number,
 	_visible: { string }?,
 	_text: string?,
+	_revision: number?,
 }
 
 local TextSync = {}
@@ -55,19 +56,6 @@ local MAX_SNAPSHOT_NODES = 8_000_000
 
 local function keyOf(author: number, seq: number): string
 	return tostring(author) .. ":" .. tostring(seq)
-end
-
-local function splitKey(key: string): (number, number)
-	local colon = string.find(key, ":", 1, true)
-	if not colon then
-		return -1, -1
-	end
-	local author = tonumber(string.sub(key, 1, colon - 1))
-	local seq = tonumber(string.sub(key, colon + 1))
-	if author == nil or seq == nil or author < 0 or seq < 0 or author % 1 ~= 0 or seq % 1 ~= 0 then
-		return -1, -1
-	end
-	return author, seq
 end
 
 local function insertChild(state: State, parent: string, id: string)
@@ -90,6 +78,7 @@ local function insertChild(state: State, parent: string, id: string)
 end
 
 local function invalidate(state: State)
+	state._revision = (state._revision or 0) + 1
 	state._visible = nil
 	state._text = nil
 end
@@ -152,7 +141,7 @@ local function materialize(state: State): ({ string }, string)
 	return visible, joined
 end
 
-function TextSync.New(scriptId: string, text: string): State
+function TextSync.New(scriptId: string, text: string, checkpoint: (() -> ())?): State
 	local codepointCount = utf8.len(text)
 	if codepointCount == nil or codepointCount > MAX_SNAPSHOT_NODES then
 		error("script text is invalid UTF-8 or exceeds the CRDT node limit")
@@ -170,6 +159,7 @@ function TextSync.New(scriptId: string, text: string): State
 	local visible: { string } = {}
 	for _, codepoint in utf8.codes(text) do
 		seq += 1
+		if checkpoint and seq % 2048 == 0 then checkpoint() end
 		local char = utf8.char(codepoint)
 		local id = addNode(state, 0, seq, parent, char, false)
 		table.insert(visible, id)
@@ -691,52 +681,63 @@ function TextSync.ApplyDocumentChanges(
 	return ops, nextSequence, nil
 end
 
-function TextSync.Serialize(state: State): buffer
-	local ids: { string } = {}
-	for id in state.nodes do
-		table.insert(ids, id)
+-- UCTX v1 identifies parents by ID, not position. Ordered child lists
+-- give a stable traversal without sorting every character of the script.
+function TextSync.Serialize(state: State, checkpoint: (() -> ())?): buffer
+	local revision = state._revision
+	local function pause()
+		if checkpoint then checkpoint() end
+		if revision ~= state._revision then error("Script changed during snapshot", 0) end
 	end
-	if #ids ~= state.nodeCount or #ids > MAX_SNAPSHOT_NODES then
-		error("text CRDT node count is inconsistent or exceeds the snapshot limit")
+	local count = state.nodeCount
+	if count > MAX_SNAPSHOT_NODES then error("text snapshot is too large") end
+	local byteCount = HEADER_BYTES + RECORD_FIXED_BYTES * count
+	local seen = 0
+	for _, node in state.nodes do
+		byteCount += #node.char
+		seen += 1
+		if seen % 2048 == 0 then pause() end
 	end
-	table.sort(ids, function(a, b)
-		local an, bn = state.nodes[a], state.nodes[b]
-		return an.author == bn.author and an.seq < bn.seq or an.author < bn.author
-	end)
-	local byteCount = HEADER_BYTES
-	for _, id in ids do
-		byteCount += RECORD_FIXED_BYTES + #state.nodes[id].char
-	end
+	if seen ~= count then error("text CRDT node count is inconsistent") end
 	local out = buffer.create(byteCount)
-	for i = 1, #MAGIC do
-		buffer.writeu8(out, i - 1, string.byte(MAGIC, i))
-	end
+	buffer.writestring(out, 0, MAGIC)
 	buffer.writeu8(out, 4, FORMAT_VERSION)
-	buffer.writeu32(out, 5, #ids)
+	buffer.writeu32(out, 5, count)
 	local offset = HEADER_BYTES
-	for _, id in ids do
+	local stack: { string } = {}
+	local roots = state.children[ROOT] or {}
+	for i = #roots, 1, -1 do table.insert(stack, roots[i]) end
+	local written = 0
+	while #stack > 0 do
+		local id = table.remove(stack) :: string
 		local node = state.nodes[id]
-		local parentAuthor, parentSeq = splitKey(node.parent)
+		local parent = state.nodes[node.parent]
+		if not parent and node.parent ~= ROOT then error("missing text parent") end
 		buffer.writeu32(out, offset, node.author)
 		buffer.writeu32(out, offset + 4, node.seq)
-		buffer.writeu32(out, offset + 8, math.max(0, parentAuthor))
-		buffer.writeu32(out, offset + 12, math.max(0, parentSeq))
+		buffer.writeu32(out, offset + 8, if parent then parent.author else 0)
+		buffer.writeu32(out, offset + 12, if parent then parent.seq else 0)
 		buffer.writeu8(out, offset + 16, if node.deleted then 1 else 0)
 		buffer.writeu8(out, offset + 17, #node.char)
-		for i = 1, #node.char do
-			buffer.writeu8(out, offset + RECORD_FIXED_BYTES + i - 1, string.byte(node.char, i))
-		end
+		buffer.writestring(out, offset + RECORD_FIXED_BYTES, node.char)
 		offset += RECORD_FIXED_BYTES + #node.char
+		-- Descendants of tombstones are still valid insertion anchors.
+		local children = state.children[id]
+		if children then
+			for i = #children, 1, -1 do table.insert(stack, children[i]) end
+		end
+		written += 1
+		if written % 2048 == 0 then pause() end
 	end
+	if written ~= count or offset ~= byteCount then error("incomplete text snapshot") end
 	return out
 end
 
-function TextSync.Deserialize(scriptId: string, input: buffer): State
+function TextSync.Deserialize(scriptId: string, input: buffer, checkpoint: (() -> ())?): State
 	if type(scriptId) ~= "string" then
 		error("text snapshot has no script id")
 	end
-	local bytes = buffer.tostring(input)
-	if buffer.len(input) < HEADER_BYTES or string.sub(bytes, 1, 4) ~= MAGIC then
+	if buffer.len(input) < HEADER_BYTES or buffer.readstring(input, 0, 4) ~= MAGIC then
 		error("bad text snapshot header")
 	end
 	if buffer.readu8(input, 4) ~= FORMAT_VERSION then
@@ -748,7 +749,8 @@ function TextSync.Deserialize(scriptId: string, input: buffer): State
 	end
 	local state: State = { scriptId = scriptId, nodes = {}, children = {}, nodeCount = 0 }
 	local offset = HEADER_BYTES
-	for _ = 1, count do
+	for i = 1, count do
+		if checkpoint and i % 2048 == 0 then checkpoint() end
 		if offset + RECORD_FIXED_BYTES > buffer.len(input) then
 			error("truncated text snapshot")
 		end
@@ -764,7 +766,7 @@ function TextSync.Deserialize(scriptId: string, input: buffer): State
 		if charBytes < 1 or charBytes > 4 or offset + RECORD_FIXED_BYTES + charBytes > buffer.len(input) then
 			error("bad text snapshot character record")
 		end
-		local char = string.sub(bytes, offset + RECORD_FIXED_BYTES + 1, offset + RECORD_FIXED_BYTES + charBytes)
+		local char = buffer.readstring(input, offset + RECORD_FIXED_BYTES, charBytes)
 		if utf8.len(char) ~= 1 then
 			error("text snapshot contains an invalid codepoint")
 		end
@@ -784,7 +786,10 @@ function TextSync.Deserialize(scriptId: string, input: buffer): State
 	-- Build child lists in linear time, then sort each sibling set once.
 	-- Repeated sorted insertion here becomes quadratic for long-lived scripts
 	-- with many edits at the same anchor.
+	local processed = 0
 	for id, node in state.nodes do
+		processed += 1
+		if checkpoint and processed % 2048 == 0 then checkpoint() end
 		if node.parent ~= ROOT and state.nodes[node.parent] == nil then
 			error("text snapshot refers to a missing parent")
 		end
@@ -796,6 +801,9 @@ function TextSync.Deserialize(scriptId: string, input: buffer): State
 		table.insert(children, id)
 	end
 	for _, siblings in state.children do
+		processed += 1
+		if checkpoint and processed % 2048 == 0 then checkpoint() end
+		if #siblings < 2 then continue end
 		table.sort(siblings, function(a, b)
 			local left, right = state.nodes[a], state.nodes[b]
 			return left.author == right.author and left.seq > right.seq or left.author > right.author
@@ -804,7 +812,10 @@ function TextSync.Deserialize(scriptId: string, input: buffer): State
 
 	-- Every node must be reachable from ROOT. Missing parents are caught
 	-- above; any remaining nodes are part of a cycle or another bad component.
-	local visited: { [string]: true } = {}
+	-- Each ID has exactly one parent, so a cycle cannot be reached
+	-- from ROOT. Count reachable nodes while materializing once.
+	local visible: { string } = {}
+	local text: { string } = {}
 	local stack: { string } = {}
 	local roots = state.children[ROOT] or {}
 	for i = #roots, 1, -1 do
@@ -813,11 +824,13 @@ function TextSync.Deserialize(scriptId: string, input: buffer): State
 	local reachable = 0
 	while #stack > 0 do
 		local id = table.remove(stack) :: string
-		if visited[id] then
-			error("text snapshot contains a cycle")
+		local node = state.nodes[id]
+		if not node.deleted then
+			table.insert(visible, id)
+			table.insert(text, node.char)
 		end
-		visited[id] = true
 		reachable += 1
+		if checkpoint and reachable % 2048 == 0 then checkpoint() end
 		local children = state.children[id]
 		if children then
 			for i = #children, 1, -1 do
@@ -828,7 +841,8 @@ function TextSync.Deserialize(scriptId: string, input: buffer): State
 	if reachable ~= count then
 		error("text snapshot contains unreachable nodes or a cycle")
 	end
-	materialize(state)
+	state._visible = visible
+	state._text = table.concat(text)
 	return state
 end
 

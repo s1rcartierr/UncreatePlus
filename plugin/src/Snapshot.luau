@@ -23,6 +23,7 @@ local Registry = require(script.Parent.Registry)
 local Schema = require(script.Parent.Schema)
 local Strings = require(script.Parent.Strings)
 local TerrainSync = require(script.Parent.TerrainSync)
+local TextSync = require(script.Parent.TextSync)
 local Types = require(script.Parent.Types)
 
 local GROUP_INSTANCES = 4000 -- instances per serialized chunk
@@ -33,9 +34,27 @@ export type Progress = (stage: "pack" | "upload", done: number, total: number) -
 
 local Snapshot = {}
 
+-- Cache the encoded wire payload, not the project's raw node buffers.
+-- The weak key drops replaced/removed scripts and disconnected sessions.
+type Cached = { revision: number?, data: string, compressed: boolean }
+local cachedTexts: { [TextSync.State]: Cached } = setmetatable({}, { __mode = "k" }) :: any
+
+local function packText(state: TextSync.State, checkpoint: () -> ()): Cached
+	local cached = cachedTexts[state]
+	if cached and cached.revision == state._revision then return cached end
+	local revision = state._revision
+	local raw = TextSync.Serialize(state, checkpoint)
+	checkpoint()
+	local data, compressed = Codec.Pack(raw)
+	if revision ~= state._revision then error("Script changed during snapshot", 0) end
+	local result = { revision = revision, data = data, compressed = compressed }
+	cachedTexts[state] = result
+	return result
+end
+
 -- Root properties into the manifest; synced children into groups, one
 -- rbxm chunk each. Also ids anything not registered yet.
-function Snapshot.Plan(reg: Registry.Registry, resolver: Codec.Resolver, terrainBounds: TerrainSync.Bounds?): (Types.Manifest, { Group })
+function Snapshot.Plan(reg: Registry.Registry, resolver: Codec.Resolver, terrainBounds: TerrainSync.Bounds?, checkpoint: () -> ()): (Types.Manifest, { Group })
 	local manifest: Types.Manifest = { v = 2, roots = {}, chunks = {}, refs = {}, texts = {} }
 	if terrainBounds then
 		manifest.terrain = { bounds = TerrainSync.ToWire(terrainBounds), chunks = {} }
@@ -59,6 +78,7 @@ function Snapshot.Plan(reg: Registry.Registry, resolver: Codec.Resolver, terrain
 		local current: { Instance } = {}
 		local count = 0
 		for _, child in reg:SyncedChildren(root) do
+			checkpoint()
 			reg:RegisterTree(child) -- no-op for registered nodes
 			local size = #child:GetDescendants() + 1
 			if count > 0 and count + size > GROUP_INSTANCES then
@@ -72,13 +92,13 @@ function Snapshot.Plan(reg: Registry.Registry, resolver: Codec.Resolver, terrain
 			table.insert(groups, { root = rootId, list = current })
 		end
 	end
-	Snapshot._collectCrossRefs(reg, manifest, groups)
+	Snapshot._collectCrossRefs(reg, manifest, groups, checkpoint)
 	return manifest, groups
 end
 
 -- rbxm drops references that leave a chunk; the manifest lists them so a
 -- joiner restores them after every chunk is placed.
-function Snapshot._collectCrossRefs(reg: Registry.Registry, manifest: Types.Manifest, groups: { Group })
+function Snapshot._collectCrossRefs(reg: Registry.Registry, manifest: Types.Manifest, groups: { Group }, checkpoint: () -> ())
 	local groupOf: { [Instance]: number } = {}
 	for index, group in groups do
 		for _, child in group.list do
@@ -88,6 +108,7 @@ function Snapshot._collectCrossRefs(reg: Registry.Registry, manifest: Types.Mani
 	for index, group in groups do
 		for _, child in group.list do
 			Registry.Walk(child, function(node: Instance)
+				checkpoint()
 				Schema.ForEachRef(node, function(prop: string, target: Instance)
 					local top = reg:TopLevelOf(target)
 					local nodeId, targetId = reg:IdOf(node), reg:IdOf(target)
@@ -117,12 +138,13 @@ function Snapshot.Pack(
 	cancelled: () -> boolean,
 	skipped: (inst: Instance, reason: string) -> (),
 	progress: Progress?,
-	textStates: { [string]: buffer }?
+	textStates: { [string]: TextSync.State },
+	checkpoint: () -> ()
 ): ({ string }?, { [string]: string }?)
 	local parts: { string } = {}
 	local terrainHashes: { [string]: string } = {}
 	local textCount = 0
-	for _ in textStates or {} do
+	for _ in textStates do
 		textCount += 1
 	end
 	local terrainCoords: { TerrainSync.Coord } = {}
@@ -136,13 +158,16 @@ function Snapshot.Pack(
 	local totalWork = #groups + textCount + #terrainCoords
 	local completed = 0
 
-	local function addBlob(raw: buffer): Types.BlobInfo
-		local text, compressed = Codec.Pack(raw)
+	local function addPacked(text: string, compressed: boolean): Types.BlobInfo
 		local first = #parts
 		for pos = 1, #text, PART_CHARS do
 			table.insert(parts, string.sub(text, pos, pos + PART_CHARS - 1))
 		end
 		return { first = first, n = #parts - first, z = if compressed then 1 else 0 }
+	end
+
+	local function addBlob(raw: buffer): Types.BlobInfo
+		return addPacked(Codec.Pack(raw))
 	end
 
 	local function addInstanceChunk(rootId: string, raw: buffer)
@@ -164,6 +189,7 @@ function Snapshot.Pack(
 			addInstanceChunk(group.root, raw)
 		else
 			for _, inst in group.list do
+				checkpoint()
 				local oneOk, one = serialize({ inst })
 				if oneOk then
 					addInstanceChunk(group.root, one)
@@ -179,11 +205,12 @@ function Snapshot.Pack(
 	end
 
 	manifest.texts = {}
-	for id, raw in textStates or {} do
+	for id, state in textStates do
 		if cancelled() then
 			return nil, nil
 		end
-		manifest.texts[id] = addBlob(raw)
+		local blob = packText(state, checkpoint)
+		manifest.texts[id] = addPacked(blob.data, blob.compressed)
 		completed += 1
 		if progress then
 			progress("pack", completed, math.max(1, totalWork))
@@ -252,6 +279,7 @@ function Snapshot.Upload(
 			progress("upload", i, #parts)
 		end
 	end
+	if cancelled() then return "cancelled" end
 	local commitOk, commitReply =
 		net:Json("POST", ("/snap/commit?token=%d&chunks=%d"):format(token, #parts), Net.ToJson(manifest))
 	if not commitOk then

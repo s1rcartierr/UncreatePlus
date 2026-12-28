@@ -2,6 +2,10 @@
 
 An independent English-language Studio collaboration plugin and project server based on [Uncreate-roblox](https://github.com/proziom/Uncreate-roblox), revision 47ee310. MIT license. Preview release.
 
+## Update from a previous Plus build
+
+Wait for local edits to sync, save a local copy, disconnect and close Studio. Replace **UncreatePlus.rbxmx** in Studio's local Plugins folder. Keep just one copy. Restart Studio and check the version in Uncreate+ settings. Version 0.1.1 uses protocol 3 and the existing snapshot format. Hosts running a Plus protocol 3 server can keep it running. Keep your project data, keys and saved profiles private.
+
 ## Start here on Windows
 
 1. Extract the Windows zip to a writable folder. Keep it together. The host starts **start-server.bat** and leaves its window open. The plugin alone is sufficient for a teammate.
