@@ -4,7 +4,7 @@ An independent English-language Studio collaboration plugin and project server b
 
 ## Update from a previous Plus build
 
-Wait for local edits to sync, save a local copy, disconnect and close Studio. Replace **UncreatePlus.rbxmx** in Studio's local Plugins folder. Keep just one copy. Restart Studio and check the version in Uncreate+ settings. Version 0.1.1 uses protocol 3 and the existing snapshot format. Hosts running a Plus protocol 3 server can keep it running. Keep your project data, keys and saved profiles private.
+Wait for local edits to sync, save a local copy, disconnect and close Studio. Replace **UncreatePlus.rbxmx** in Studio's local Plugins folder. Keep just one copy. Restart Studio and check the version in Uncreate+ settings. Version 0.1.2 uses protocol 3 and the existing snapshot format. Hosts running a Plus protocol 3 server can keep it running. Keep your project data, keys and saved profiles private.
 
 ## Start here on Windows
 

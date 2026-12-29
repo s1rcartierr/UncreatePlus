@@ -657,8 +657,12 @@ function Session._loadSnapshot(self: Session, gen: number, target: number): bool
                     checkpoint()
                     local id = obj:GetAttribute(Registry.ATTR)
                     if id then
-                        assert(not seen[id] and not reg:IsRoot(obj) and id:sub(1,1)~="@", "Conflicting IDs in snapshot. Local place kept.")
-                        seen[id]=true
+                        if type(id)~="string" or id=="" or reg:IsRoot(obj) or id:sub(1,1)=="@" or seen[id] then
+                            local prior = if seen[id] then seen[id]:GetFullName() else "reserved/invalid ID"
+                            error(("Invalid snapshot ID %s (%s / %s). Local place kept. Ask the owner to refresh the snapshot."):format(
+                                tostring(id), prior, obj:GetFullName()), 0)
+                        end
+                        seen[id]=obj
                     end
                 end)
                 table.insert(staged,{inst,root,rootId,nextId})
@@ -1604,6 +1608,7 @@ function Session._pushNew(self: Session, out: Outgoing, inst: Instance, parentId
         if not node.Archivable then return end
         local id=reg:IdOf(node)
         if not id then return end
+        reg:RestoreId(node, id)
         if fresh and not fresh[node] then
             omit[id]=true
             mark(self._dirty,node,"Parent")

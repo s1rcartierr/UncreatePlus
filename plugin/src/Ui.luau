@@ -320,7 +320,7 @@ function Ui.new(widget,config)
     function self.settings(v) rules.Text=v.rules or "" bounds.Text=v.bounds or config.bounds end
     title(settings,"Local storage")
     note(settings,"Saved server profiles include their sync settings. Forget removes the local profile and its saved key. Share only the appropriate role key with a trusted collaborator.")
-    note(settings,"Uncreate+ 0.1.1   /   Protocol 3")
+    note(settings,"Uncreate+ 0.1.2   /   Protocol 3")
     local modal=box(root,"Review",at(0,0),full,bg)
     modal.Visible=false
     modal.ZIndex=10

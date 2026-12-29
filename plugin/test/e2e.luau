@@ -523,6 +523,17 @@ task.wait(1)
 check(serverRev() == revBeforeC, "joining sends nothing (no tag or property echoes)")
 check(scriptA.Source==expectedMain and scriptB.Source==expectedMain,
 	"stale editor events on join cannot roll back other clients")
+-- Model a Rojo attribute replacement on already registered instances.
+local original12=A.session._reg:IdOf(mapA.P12)
+local original13=A.session._reg:IdOf(mapA.P13)
+mapA.P12:SetAttribute("UncreateId",mapA.P14:GetAttribute("UncreateId"))
+mapA.P13:SetAttribute("UncreateId",nil)
+check(waitUntil(function()
+	return mapA.P12:GetAttribute("UncreateId")==original12 and mapA.P13:GetAttribute("UncreateId")==original13
+end,2),"external attribute replacement preserves registered IDs")
+-- Simulate a missing/deferred signal at the start of snapshot planning.
+mapA.P12._attrs.UncreateId=original13
+mapA.P13._attrs.UncreateId=nil
 local runs = 0
 local compact = A.session._compact
 A.session._compact = function(self, gen)
@@ -549,6 +560,9 @@ check(waitUntil(function()
 	return D.status == "Live"
 end, 15), "D is live")
 converge(gameA, gameD, "joiner after compaction matches")
+check(D.session._reg:Find(original12)==gameD:GetService("Workspace").Map.P12
+	and D.session._reg:Find(original13)==gameD:GetService("Workspace").Map.AfterSnapshot,
+	"late joiner gets original IDs and post-snapshot edits after attribute drift")
 local terrainD = gameD:GetService("Workspace").Terrain
 local finalMaterial, finalSolid, finalLiquid = terrainD:GetCell(0, 0, 0)
 local emptyMaterial, emptySolid, emptyLiquid = terrainD:GetCell(1, 0, 0)

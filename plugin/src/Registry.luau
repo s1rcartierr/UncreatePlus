@@ -253,6 +253,15 @@ function Registry.Stamp(self: Registry, inst: Instance, nextId: IdSource?): stri
 	return id
 end
 
+-- The registry is authoritative once registered. Rojo/undo may replace
+-- AttributesSerialize without replacing the Instance. Never mint a new ID
+-- here: the server index, references and collaborative text use the old ID.
+function Registry.RestoreId(self: Registry, inst: Instance, id: string)
+	if inst:GetAttribute(ATTR) ~= id then
+		inst:SetAttribute(ATTR, id)
+	end
+end
+
 -- Subscriptions -------------------------------------------------------------
 
 function Registry.Register(self: Registry, inst: Instance, id: string)
@@ -293,7 +302,10 @@ function Registry._connect(self: Registry, inst: Instance): { RBXScriptConnectio
 	table.insert(
 		conns,
 		inst.AttributeChanged:Connect(function(name: string)
-			if name ~= ATTR then
+			if name == ATTR then
+				local id = self._idOf[inst]
+				if id then self:RestoreId(inst, id) end
+			else
 				onAttr(inst, name)
 			end
 		end)
@@ -339,7 +351,10 @@ end
 -- Stamps and registers root and every archivable descendant.
 function Registry.RegisterTree(self: Registry, root: Instance, nextId: IdSource?)
 	Registry.Walk(root, function(node: Instance)
-		if self._idOf[node] == nil then
+		local id = self._idOf[node]
+		if id then
+			self:RestoreId(node, id)
+		else
 			self:Register(node, self:Stamp(node, nextId))
 		end
 	end)
