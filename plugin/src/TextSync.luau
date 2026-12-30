@@ -43,6 +43,8 @@ export type State = {
 	_visible: { string }?,
 	_text: string?,
 	_revision: number?,
+	_seed: boolean?,
+	_packed: buffer?,
 }
 
 local TextSync = {}
@@ -170,7 +172,26 @@ function TextSync.New(scriptId: string, text: string, checkpoint: (() -> ())?): 
 	return state
 end
 
+-- Cold scripts need their text, not two hash tables for every character.
+-- Untouched sources are deterministic. Edited sources retain all UCTX anchors.
+function TextSync.Seed(scriptId: string, text: string): State
+	local count = utf8.len(text)
+	if count == nil or count > MAX_SNAPSHOT_NODES then
+		error("script text is invalid UTF-8 or exceeds the CRDT node limit")
+	end
+	return { scriptId = scriptId, nodes = {}, children = {}, nodeCount = count, _seed = true, _text = text }
+end
+
+local function expand(state: State, checkpoint: (() -> ())?)
+	if not state._seed and not state._packed then return end
+	local full = if state._seed then TextSync.New(state.scriptId, state._text :: string, checkpoint)
+		else TextSync.Deserialize(state.scriptId, state._packed :: buffer, checkpoint)
+	state.nodes, state.children, state._visible = full.nodes, full.children, full._visible
+	state._seed, state._packed = nil, nil
+end
+
 function TextSync.GetText(state: State): string
+	if state._text ~= nil then return state._text end
 	local _, text = materialize(state)
 	return text
 end
@@ -205,7 +226,8 @@ local function markDeleteRun(state: State, run: DeleteRun)
 	end
 end
 
-function TextSync.Apply(state: State, op: Operation): (boolean, string?)
+function TextSync.Apply(state: State, op: Operation, checkpoint: (() -> ())?): (boolean, string?)
+	expand(state, checkpoint)
 	if type(op) ~= "table" then
 		return false, "text operation is not an object"
 	end
@@ -342,6 +364,7 @@ function TextSync.ReplaceRange(
 	author: number,
 	nextSequence: number
 ): (Operation?, number, string?)
+	expand(state)
 	local visible, currentText = materialize(state)
 	if type(replacement) ~= "string" or utf8.len(replacement) == nil then
 		return nil, nextSequence, "replacement is not valid UTF-8"
@@ -563,6 +586,7 @@ function TextSync.ApplyDocumentChanges(
 	author: number,
 	nextSequence: number
 ): ({ Operation }, number, string?)
+	expand(state)
 	local ops: { Operation } = {}
 	if type(oldText) ~= "string" or utf8.len(oldText) == nil then
 		return ops, nextSequence, "previous document text is not valid UTF-8"
@@ -684,6 +708,30 @@ end
 -- UCTX v1 identifies parents by ID, not position. Ordered child lists
 -- give a stable traversal without sorting every character of the script.
 function TextSync.Serialize(state: State, checkpoint: (() -> ())?): buffer
+	if state._packed then return state._packed end
+	if state._seed then
+		local source = state._text :: string
+		local revision = state._revision
+		local out = buffer.create(HEADER_BYTES + RECORD_FIXED_BYTES * state.nodeCount + #source)
+		buffer.writestring(out, 0, MAGIC)
+		buffer.writeu8(out, 4, FORMAT_VERSION)
+		buffer.writeu32(out, 5, state.nodeCount)
+		local pos, seq = HEADER_BYTES, 0
+		for _, cp in utf8.codes(source) do
+			local char = utf8.char(cp)
+			buffer.writeu32(out, pos + 12, seq)
+			seq += 1
+			buffer.writeu32(out, pos + 4, seq)
+			buffer.writeu8(out, pos + 17, #char)
+			buffer.writestring(out, pos + RECORD_FIXED_BYTES, char)
+			pos += RECORD_FIXED_BYTES + #char
+			if checkpoint and seq % 2048 == 0 then
+				checkpoint()
+				if revision ~= state._revision then error("Script changed during snapshot", 0) end
+			end
+		end
+		return out
+	end
 	local revision = state._revision
 	local function pause()
 		if checkpoint then checkpoint() end
@@ -844,6 +892,22 @@ function TextSync.Deserialize(scriptId: string, input: buffer, checkpoint: (() -
 	state._visible = visible
 	state._text = table.concat(text)
 	return state
+end
+
+-- Validate snapshots before the place is replaced. Do not retain the
+-- expanded graph for every document just to read its source.
+function TextSync.LoadCold(scriptId: string, input: buffer, checkpoint: (() -> ())?): State
+	local full = TextSync.Deserialize(scriptId, input, checkpoint)
+	return { scriptId = scriptId, nodes = {}, children = {}, nodeCount = full.nodeCount,
+		_text = full._text, _packed = input }
+end
+
+function TextSync.Compact(state: State, checkpoint: (() -> ())?)
+	if state._seed or state._packed then return end
+	local text = TextSync.GetText(state)
+	local bytes = TextSync.Serialize(state, checkpoint)
+	state._text, state._packed = text, bytes
+	state.nodes, state.children, state._visible = {}, {}, nil
 end
 
 return TextSync

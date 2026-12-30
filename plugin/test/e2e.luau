@@ -416,6 +416,29 @@ source.Parent=mapA
 wrap:Destroy()
 converge(gameA,gameB,"ungroup and immediately delete empty parent")
 check(mapB.NestedLogic==prevScript,"ungroup keeps original script")
+-- A preview is added between indexing and asynchronous serialization.
+do
+	local service = gameA:GetService("SerializationService")
+	local serialize = service.SerializeInstancesAsync
+	local late = Instance.new("Folder")
+	late.Name = "RaceTest"
+	local inserted = false
+	service.SerializeInstancesAsync = function(self, list)
+		if list[1].Name == "RaceTest" and not inserted then
+			inserted = true
+			local twin = mapA.P6:Clone()
+			twin.Name = "Performer"
+			twin.Parent = late
+		end
+		return serialize(self, list)
+	end
+	late.Parent = mapA
+	converge(gameA, gameB, "changes made during async serialization")
+	service.SerializeInstancesAsync = serialize
+	check(inserted and #mapB.RaceTest:GetChildren() == 1 and mapB.RaceTest.Performer:GetAttribute("UncreateId") ~= mapB.P6:GetAttribute("UncreateId"), "late clone has one fresh identity")
+	late:Destroy()
+	converge(gameA,gameB,"race cleanup")
+end
 local copy = mapA.P6:Clone() -- carries P6's UncreateId
 copy.Name = "P6copy"
 copy.Parent = mapA

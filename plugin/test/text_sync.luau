@@ -214,3 +214,25 @@ do
 end
 
 print("TEXT SYNC TESTS PASSED")
+
+-- Cold script states keep IDs across a snapshot and concurrent edits.
+do
+	local source = "h" .. utf8.char(233) .. "llo " .. utf8.char(128065)
+	local lazy = TextSync.Seed("cold", source)
+	local hot = TextSync.New("cold", source)
+	assert(next(lazy.nodes) == nil and TextSync.GetText(lazy) == source)
+	assert(buffer.tostring(TextSync.Serialize(lazy)) == buffer.tostring(TextSync.Serialize(hot)))
+	local edit = assert(TextSync.ReplaceRange(hot, 1, 3, "XY", 7, 1))
+	assert(TextSync.Apply(lazy, edit))
+	TextSync.Compact(lazy)
+	assert(next(lazy.nodes) == nil and TextSync.GetText(lazy) == TextSync.GetText(hot))
+	local cold = TextSync.LoadCold("cold", TextSync.Serialize(lazy))
+	local remote = TextSync.New("cold", source)
+	local concurrent = assert(TextSync.ReplaceRange(remote, 3, 3, "!", 5, 1))
+	for _, state in {cold, lazy, hot} do
+		assert(TextSync.Apply(state, concurrent))
+		TextSync.Compact(state)
+	end
+	assert(buffer.tostring(TextSync.Serialize(cold)) == buffer.tostring(TextSync.Serialize(hot)))
+	assert(TextSync.GetText(lazy) == TextSync.GetText(hot))
+end

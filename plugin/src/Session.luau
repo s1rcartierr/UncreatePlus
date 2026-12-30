@@ -686,7 +686,7 @@ function Session._loadSnapshot(self: Session, gen: number, target: number): bool
         local raw=Snapshot.FetchBlob(self._net,header.snapRev,blob.first,blob.n,blob.z==1)
         if not raw then return true end
         checkpoint()
-        textData[id]=TextSync.Deserialize(id,raw,checkpoint)
+        textData[id]=TextSync.LoadCold(id,raw,checkpoint)
     end
     if self._gen ~= gen then return false end
 	local batches = self:_joinBatches(gen, header.snapRev, target)
@@ -764,11 +764,32 @@ function Session._loadSnapshot(self: Session, gen: number, target: number): bool
     end
     self:_seedAllTexts(checkpoint)
 	self._appliedRev = header.snapRev
+	-- Limit how many character graphs remain resident during a long replay.
+	local active: { [string]: boolean } = {}
+	local cost = 0
+	local function cool()
+		for id in active do
+			local state = self._texts[id]
+			if state then TextSync.Compact(state, checkpoint) end
+		end
+		table.clear(active)
+		cost = 0
+	end
 	for _,batch in batches do
 		if self._gen ~= gen then return false end
 		local ok, err = self:_applyBatch(batch)
 		if not ok then error("History replay failed: "..tostring(err),0) end
+		for _,op in batch.o do
+			local id = op.id
+			if op.t == "text" and id and not active[id] and self._texts[id] then
+				active[id] = true
+				cost += self._texts[id].nodeCount
+			end
+		end
+		if cost >= 120000 then cool() end
+		checkpoint()
 	end
+	cool()
 	self._appliedRev = math.max(self._appliedRev, target)
 	self:_log(Strings.LogLoaded:format(reg:Count(), os.clock() - started))
 	return false
@@ -814,7 +835,7 @@ function Session._ensureTextState(self: Session, inst: Instance, checkpoint: (()
 		if not ok or type(source) ~= "string" then
 			return nil
 		end
-		local createOk, created = pcall(TextSync.New, id, source, checkpoint)
+		local createOk, created = pcall(TextSync.Seed, id, source)
 		if checkpoint then
 			checkpoint()
 			if self._texts[id] then return self._texts[id] end
@@ -956,7 +977,7 @@ function Session._onDocumentOpened(self: Session, doc: ScriptDocument)
 	if self._texts[id] == nil and textOk and type(text) == "string" then
 		-- An already-open document may contain Drafts Mode text newer than
 		-- LuaSourceContainer.Source. Use it as the initial shared state.
-		local createOk, state = pcall(TextSync.New, id, text)
+		local createOk, state = pcall(TextSync.Seed, id, text)
 		if createOk then
 			self._texts[id] = state
 		else
@@ -1385,7 +1406,8 @@ function Session._applyText(self: Session, op: Op)
 	if state == nil then
 		return
 	end
-	local ok, err = TextSync.Apply(state, op :: any)
+	local checkpoint = if self._joining then snapshotBudget(self, self._gen) else nil
+	local ok, err = TextSync.Apply(state, op :: any, checkpoint)
 	if not ok then
 		error("invalid collaborative text operation: " .. tostring(err))
 	end
@@ -1622,15 +1644,16 @@ function Session._pushNew(self: Session, out: Outgoing, inst: Instance, parentId
         for _,child in node:GetChildren() do collect(child) end
     end
     collect(inst)
-    local copy = nil
+    -- Serialization yields. Freeze the indexed tree so later additions
+    -- cannot leak their inherited IDs into a batch that does not own them.
+    local copy = assert(inst:Clone(), "Cannot snapshot a non-archivable addition")
     if next(omit) then
-        copy = inst:Clone()
         for _,node in copy:GetDescendants() do
             if omit[node:GetAttribute(Registry.ATTR)] then node:Destroy() end
         end
     end
-    local ok, raw = pcall(SerializationService.SerializeInstancesAsync, SerializationService, {copy or inst})
-    if copy then copy:Destroy() end
+    local ok, raw = pcall(SerializationService.SerializeInstancesAsync, SerializationService, {copy})
+    copy:Destroy()
     if not ok then
         error(Strings.LogSerializeFailed:format(inst:GetFullName(), tostring(raw)),0)
     end
@@ -2041,7 +2064,7 @@ function Session._applyProperty(self: Session, inst: Instance, prop: string, enc
 			setShadow(self._shadow, inst, "Source", value)
 			local id = reg:IdOf(inst)
 			if id then
-				local createOk, state = pcall(TextSync.New, id, value)
+				local createOk, state = pcall(TextSync.Seed, id, value)
 				if createOk then
 					self._texts[id] = state
 					self._textViewDirty[id] = true
