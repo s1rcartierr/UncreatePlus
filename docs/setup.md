@@ -4,7 +4,7 @@ An independent English-language Studio collaboration plugin and project server b
 
 ## Update from a previous Plus build
 
-Wait for local edits to sync, save a local copy, disconnect and close Studio. Replace **UncreatePlus.rbxmx** in Studio's local Plugins folder. Keep just one copy. Restart Studio and check the version in Uncreate+ settings. Version 0.1.3 uses protocol 3 and the existing snapshot format. Hosts running a Plus protocol 3 server can keep it running. Keep your project data, keys and saved profiles private.
+Wait for local edits to sync, save a local copy, disconnect and close Studio. Replace **UncreatePlus.rbxmx** in Studio's local Plugins folder. Keep just one copy. Restart Studio and check the version in Uncreate+ settings. Version 0.1.4 uses protocol 3 and the existing snapshot format. Hosts running a Plus protocol 3 server can keep it running. Keep your project data, keys and saved profiles private.
 
 ## Start here on Windows
 
@@ -16,6 +16,8 @@ Wait for local edits to sync, save a local copy, disconnect and close Studio. Re
 6. The profile is saved on the first successful connection. **Remember key** is optional and stores the key as plain text in local Studio settings. Saved cards remember the display name, server, terrain bounds and exclusions. Connect from the card and review the prompt. Forget removes the stored profile.
 
 ## Project safeguards
+
+- If you see **Sync interrupted**, save a separate local copy before reconnecting. Returning from a play test can leave sync off. Check the Live tab before continuing. Cancel a full reload if you have local changes you still need to save.
 
 - Protocol 3 requires the Plus plugin and Plus server together. It does not import the old server database. To migrate, open the desired version of the original project, disconnect legacy sync, save a local copy, then host that place on an empty Plus project. Do not mix project data directories.
 - Use only a trusted private network. The server uses plain HTTP, and anyone with a write key can change your project within their role. Developers can edit scripts. User-entered names in history are labels, not verified identities. Never send anyone your keys file or your live data folder. Do not expose ports to the public internet.

@@ -44,9 +44,24 @@ ui.forget=function(i)
         persist()
     end
 end
+-- A plugin can unload during a play test or a Studio crash before a warning
+-- renders. Keep a per-place marker until an explicit disconnect.
+local marker="UncreatePlusSession_"..tostring(game.PlaceId)
+local function remember(value)
+    pcall(function() plugin:SetSetting(marker,value) end)
+end
+local known,interrupted=pcall(function() return plugin:GetSetting(marker) end)
+local offlineMessage="Previous session ended without Disconnect. Sync is OFF. Save a local copy before reconnecting."
+if known and interrupted==true then
+    widget.Enabled=true
+    widget.Title="Uncreate+  /  NOT CONNECTED"
+    ui.message(offlineMessage,true)
+    warn("[Uncreate+] "..offlineMessage)
+end
 local session
 local function reset()
     session=nil
+    widget.Title="Uncreate+"
     ui.cancel()
     ui.peers({},0)
     ui.lockList({})
@@ -58,7 +73,7 @@ ui.stop=function()
     local s=session
     if not s then return end
     if s:_hasUnsentChanges() and not ui.confirm("There are unsent edits. Save your place locally. Disconnect and discard the outgoing queue?") then return end
-    if session==s then reset() s:Stop() end
+    if session==s then remember(false) reset() s:Stop() end
 end
 local function command(action,data)
     local s=session
@@ -122,11 +137,25 @@ ui.connect=function(v)
     v.rules,v.bounds=ui.readSettings()
     local s
     local first=true
+    local alerted=false
     s=Session.new(v.url,v.key,v.name,{
         OnStatus=function(status,text)
             if session~=s then return end
+            if status=="Error" and (not alerted or s._blocked) then
+                alerted=true
+                widget.Title="Uncreate+  /  SYNC INTERRUPTED"
+                if not first then remember(true) end
+                widget.Enabled=true
+                warn("[Uncreate+] "..tostring(text).." Save a local copy before reconnecting.")
+                ui.show("Live")
+                ui.log("SYNC INTERRUPTED  /  Save locally before reconnecting.")
+            elseif status=="Live" or status=="Idle" then
+                alerted=false
+                widget.Title="Uncreate+"
+            end
             if status=="Idle" or (status=="Error" and s:ClientId()==0) then
                 reset()
+                if status=="Error" then widget.Title="Uncreate+  /  NOT CONNECTED" end
                 ui.message(text,status=="Error")
                 ui.show("Servers")
                 return
@@ -134,6 +163,7 @@ ui.connect=function(v)
             ui.status(status,text,s)
             if status=="Live" and first then
                 first=false
+                remember(true)
                 for i=#profiles,1,-1 do
                     if profiles[i].url==v.url then table.remove(profiles,i) end
                 end
@@ -147,7 +177,11 @@ ui.connect=function(v)
         end,
         OnLog=function(text) if session==s then ui.log(text) end end,
         OnPeers=function(peers) if session==s then ui.peers(peers,s:ClientId()) end end,
-        Confirm=function(text) return session==s and ui.confirm(text) end,
+        Confirm=function(text)
+            if session~=s then return false end
+            widget.Enabled=true
+            return ui.confirm(text)
+        end,
     },v.bounds)
     local ok,err=pcall(s.Configure,s,v.rules)
     if not ok then ui.message(tostring(err),true) return end

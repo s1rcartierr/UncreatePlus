@@ -894,12 +894,165 @@ function TextSync.Deserialize(scriptId: string, input: buffer, checkpoint: (() -
 	return state
 end
 
--- Validate snapshots before the place is replaced. Do not retain the
--- expanded graph for every document just to read its source.
+-- Keep a join's history in wire form. Handles are byte offsets, with zero
+-- reserved for ROOT. No per-character node, child table or string ID is needed.
+-- Input is never mutated. Publish the result only once every operation passes.
+local function replayPacked(id: string, input: buffer, ops: { Operation }, checkpoint: (() -> ())?): State
+	local size = buffer.len(input)
+	assert(type(id) == "string" and size >= HEADER_BYTES and buffer.readstring(input,0,4) == MAGIC, "bad text snapshot header")
+	assert(buffer.readu8(input,4) == FORMAT_VERSION, "unsupported text snapshot version")
+	local count = buffer.readu32(input,5)
+	assert(count <= MAX_SNAPSHOT_NODES and count * 19 <= size - HEADER_BYTES, "invalid text snapshot size")
+	local bytes = size
+	for _,op in ops do
+		assert(op.t == "text" and op.id == id and validUInt(op.c,1) and validUInt(op.n,1), "invalid text operation")
+		assert((op.d == nil or type(op.d) == "table") and (op.a == nil or type(op.a) == "string"), "invalid deletion or anchor")
+		assert(op.s == nil or type(op.s) == "string", "invalid text insertion")
+		if op.s and #op.s > 0 then
+			local n = utf8.len(op.s)
+			assert(n and n <= MAX_INSERT_CODEPOINTS and op.n+n <= 4294967295, "invalid text insertion length")
+			bytes += n * RECORD_FIXED_BYTES + #op.s
+		end
+	end
+	-- Extremely repetitive retries must not force a large scratch allocation.
+	if bytes > size + MAX_SNAPSHOT_NODES * 22 then
+		local hot = TextSync.Deserialize(id,input,checkpoint)
+		for _,op in ops do assert(TextSync.Apply(hot,op,checkpoint)) end
+		TextSync.Compact(hot,checkpoint)
+		return hot
+	end
+	local raw = input
+	if #ops > 0 then
+		raw = buffer.create(bytes)
+		buffer.copy(raw,0,input)
+	end
+	local byAuthor: { [number]: { [number]: number } } = {}
+	local first: { [number]: number } = {}
+	local sibling: { [number]: number } = {}
+	local read = buffer.readu32
+	local function find(a: number, s: number): number?
+		if a == 0 and s == 0 then return 0 end
+		local row = byAuthor[a]
+		return row and row[s]
+	end
+	local function link(p: number, a: number, s: number, parent: number)
+		local row = byAuthor[a]
+		if not row then row = {}; byAuthor[a] = row end
+		assert(not row[s],"duplicate text snapshot node")
+		row[s] = p
+		local child = first[parent]
+		local prev = 0
+		while child do
+			local ca = read(raw,child)
+			if ca < a or (ca == a and read(raw,child+4) < s) then break end
+			prev,child = child,sibling[child]
+		end
+		if child then sibling[p] = child end
+		if prev == 0 then first[parent] = p else sibling[prev] = p end
+	end
+	local pos = HEADER_BYTES
+	for i=1,count do
+		if checkpoint and i%4096==0 then checkpoint() end
+		assert(pos+RECORD_FIXED_BYTES <= size,"truncated text snapshot")
+		local n = buffer.readu8(raw,pos+17)
+		local seq = read(raw,pos+4)
+		assert(seq>0 and buffer.readu8(raw,pos+16)<=1 and n>=1 and n<=4 and pos+18+n<=size,"invalid text record")
+		assert(utf8.len(buffer.readstring(raw,pos+18,n))==1,"invalid codepoint")
+		local parent = find(read(raw,pos+8),read(raw,pos+12))
+		if not parent then
+			-- Older snapshots could list children before parents. Let the
+			-- general reader resolve them and check for cycles/missing parents.
+			local hot = TextSync.Deserialize(id,input,checkpoint)
+			for _,op in ops do assert(TextSync.Apply(hot,op,checkpoint)) end
+			TextSync.Compact(hot,checkpoint)
+			return hot
+		end
+		link(pos,read(raw,pos),seq,parent)
+		pos += 18+n
+	end
+	assert(pos==size,"trailing text snapshot bytes")
+	for _,op in ops do
+		local deleted=0
+		for _,run in op.d or {} do
+			assert(validDeleteRun(run),"invalid delete range")
+			deleted+=run.l
+			assert(deleted<=count,"oversized delete")
+			for s=run.n,run.n+run.l-1 do
+				if checkpoint and s%4096==0 then checkpoint() end
+				local target=assert(find(run.c,s),"missing delete target")
+				buffer.writeu8(raw,target+16,1)
+			end
+		end
+		if not op.s or #op.s==0 then continue end
+		local anchor=if not op.a or op.a=="" then ROOT else op.a
+		local aa,ss=string.match(anchor,"^(%d+):(%d+)$")
+		local a,s=assert(tonumber(aa)),assert(tonumber(ss))
+		assert(keyOf(a,s)==anchor,"invalid anchor")
+		local parent=assert(find(a,s),"missing anchor")
+		local seq=op.n
+		for _,cp in utf8.codes(op.s) do
+			if checkpoint and seq%4096==0 then checkpoint() end
+			local char=utf8.char(cp)
+			local old=find(op.c,seq)
+			if old then
+				assert(read(raw,old+8)==a and read(raw,old+12)==s
+					and buffer.readstring(raw,old+18,buffer.readu8(raw,old+17))==char,"text ID collision")
+				parent=old
+			else
+				count+=1
+				assert(count<=MAX_SNAPSHOT_NODES,"too many text nodes")
+				buffer.writeu32(raw,pos,op.c)
+				buffer.writeu32(raw,pos+4,seq)
+				buffer.writeu32(raw,pos+8,a)
+				buffer.writeu32(raw,pos+12,s)
+				buffer.writeu8(raw,pos+17,#char)
+				buffer.writestring(raw,pos+18,char)
+				link(pos,op.c,seq,parent)
+				parent=pos
+				pos+=18+#char
+			end
+			a,s=op.c,seq
+			seq+=1
+		end
+	end
+	local output=if #ops==0 then input else buffer.create(pos)
+	if output~=input then
+		buffer.copy(output,0,input,0,HEADER_BYTES)
+		buffer.writeu32(output,5,count)
+	end
+	local text=buffer.create(pos-HEADER_BYTES-count*18)
+	local stack: { number } = {}
+	local offset,visible=HEADER_BYTES,0
+	local node=first[0]
+	local visited=0
+	while node do
+		visited+=1
+		if checkpoint and visited%4096==0 then checkpoint() end
+		local n=buffer.readu8(raw,node+17)
+		if output~=input then buffer.copy(output,offset,raw,node,18+n) end
+		if buffer.readu8(raw,node+16)==0 then
+			buffer.copy(text,visible,raw,node+18,n)
+			visible+=n
+		end
+		offset+=18+n
+		if sibling[node] then table.insert(stack,sibling[node]) end
+		node=first[node] or table.remove(stack)
+	end
+	assert(visited==count and offset==pos,"incomplete text traversal")
+	return {scriptId=id,nodes={},children={},nodeCount=count,_text=buffer.readstring(text,0,visible),_packed=output}
+end
+
 function TextSync.LoadCold(scriptId: string, input: buffer, checkpoint: (() -> ())?): State
-	local full = TextSync.Deserialize(scriptId, input, checkpoint)
-	return { scriptId = scriptId, nodes = {}, children = {}, nodeCount = full.nodeCount,
-		_text = full._text, _packed = input }
+	return replayPacked(scriptId,input,{},checkpoint)
+end
+
+function TextSync.Replay(state: State, ops: { Operation }, checkpoint: (() -> ())?)
+	if #ops==0 then return end
+	local result=replayPacked(state.scriptId,TextSync.Serialize(state,checkpoint),ops,checkpoint)
+	state.nodes,state.children,state.nodeCount=result.nodes,result.children,result.nodeCount
+	state._seed,state._visible=nil,nil
+	state._text,state._packed=result._text,result._packed
+	state._revision=(state._revision or 0)+#ops
 end
 
 function TextSync.Compact(state: State, checkpoint: (() -> ())?)

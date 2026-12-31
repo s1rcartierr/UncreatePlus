@@ -142,6 +142,9 @@ export type Session = typeof(setmetatable(
 		_textExpected: { [string]: string },
 		_textViewDirty: { [string]: true },
 		_joining: boolean,
+		_joinOps: { [TextSync.State]: { TextSync.Operation } },
+		_pollLost: boolean,
+		_sendLost: boolean,
 		_lastPeers: { Types.Peer },
 		_resolver: Codec.Resolver,
 		_gen: number, -- bumped by Start/Stop; loops of an older generation exit
@@ -217,6 +220,9 @@ function Session.new(url: string, key: string, name: string, callbacks: Callback
 		_textExpected = {},
 		_textViewDirty = {},
 		_joining = false,
+		_joinOps = {},
+		_pollLost = false,
+		_sendLost = false,
 		_lastPeers = {},
 		_resolver = {
 			IdOf = function(inst: Instance): string?
@@ -364,6 +370,7 @@ function Session._setStatus(self: Session, status: Types.Status, text: string)
 end
 
 function Session._showLive(self: Session)
+	if self._blocked or self._pollLost or self._sendLost then return end
 	self:_setStatus("Live", Strings.StatusLive:format(self._project, self._appliedRev, self._reg:Count()))
 end
 
@@ -398,6 +405,8 @@ end
 
 function Session._teardown(self: Session)
 	self._joining = false
+	self._pollLost, self._sendLost = false, false
+	table.clear(self._joinOps)
 	for _, conn in self._hooks do
 		conn:Disconnect()
 	end
@@ -499,6 +508,13 @@ function Session._run(self: Session, gen: number, isResync: boolean)
     local action = if isEmptyServer then "Upload this place to the empty server?" else
         ("Replace local content with %d server objects? Save a local copy first. Terrain inside the server bounds is replaced."):format(hello.count)
     local question = title.."\n\n"..action.."\n\nLocal: "..total.." objects\n"..table.concat(stats,", ").."\n\nExcluded: "..(if self._rules=="" then "None" else self._rules)
+    if not isResync and not isEmptyServer and total > hello.count + math.max(100,hello.count*0.05) then
+        local warning = ("Local place: %d objects. Server: %d.\n\nThe server has fewer objects. Local changes may be missing there. Save a separate .rbxl before replacing this place. Continue to review?"):format(total,hello.count)
+        if not self._cb.Confirm(warning) or self._gen ~= gen then
+            if self._gen == gen then self:Stop() end
+            return
+        end
+    end
     if not isResync and not self._cb.Confirm(question) then
         self:Stop()
         return
@@ -513,8 +529,16 @@ function Session._run(self: Session, gen: number, isResync: boolean)
 		return
 	end
 	self:_showLive()
-	task.spawn(self._pollLoop, self, gen)
-	task.spawn(self._flushLoop, self, gen)
+	local function supervise(loop: (Session, number) -> ())
+		task.spawn(function()
+			local ok, err = pcall(loop, self, gen)
+			if self._gen == gen and not self._blocked then
+				self:_pause(if ok then "Sync worker stopped" else tostring(err))
+			end
+		end)
+	end
+	supervise(self._pollLoop)
+	supervise(self._flushLoop)
 	self._presence:Start()
 end
 
@@ -610,11 +634,12 @@ end
 
 -- Bound Lua work between frames for both the owner and late joiners.
 local function snapshotBudget(self: Session, gen: number, base: number?): () -> ()
-	local deadline = os.clock() + 0.006
+	local slice = if self._joining then 0.010 else 0.006
+	local deadline = os.clock() + slice
 	return function()
 		if os.clock() >= deadline then
 			task.wait()
-			deadline = os.clock() + 0.006
+			deadline = os.clock() + slice
 		end
 		if self._gen ~= gen then error("Snapshot cancelled", 0) end
 		if base and (self._blocked or self._appliedRev ~= base) then
@@ -681,14 +706,38 @@ function Session._loadSnapshot(self: Session, gen: number, target: number): bool
             terrainData[i]=raw
         end
     end
-    for id,blob in manifest.texts or {} do
-        if self._gen ~= gen then return false end
-        local raw=Snapshot.FetchBlob(self._net,header.snapRev,blob.first,blob.n,blob.z==1)
-        if not raw then return true end
-        checkpoint()
-        textData[id]=TextSync.LoadCold(id,raw,checkpoint)
-    end
-    if self._gen ~= gen then return false end
+	-- Bounded window for old snapshots with hundreds of isolated script blobs.
+	-- Keep the HTTP budget, decode on this thread, and never commit a partial set.
+	local jobs = {}
+	for id, blob in manifest.texts or {} do
+		table.insert(jobs, {id=id, blob=blob})
+	end
+	for first=1,#jobs,4 do
+		if self._gen ~= gen then return false end
+		local last = math.min(first+3,#jobs)
+		local results: {[number]: any} = {}
+		local pending = last-first+1
+		for i=first,last do
+			local blob = jobs[i].blob
+			task.spawn(function()
+				results[i] = table.pack(pcall(Snapshot.FetchBlob, self._net, header.snapRev, blob.first, blob.n, blob.z==1))
+				pending -= 1
+			end)
+		end
+		while pending > 0 do
+			task.wait()
+			if self._gen ~= gen then return false end
+		end
+		for i=first,last do
+			local ok,raw = table.unpack(results[i],1,2)
+			if not ok then error(raw,0) end
+			if not raw then return true end
+			local id = jobs[i].id
+			textData[id] = TextSync.LoadCold(id,raw,checkpoint)
+		end
+		self:_setStatus("Loading", ("Scripts %d / %d"):format(last,#jobs))
+	end
+	if self._gen ~= gen then return false end
 	local batches = self:_joinBatches(gen, header.snapRev, target)
 	if self._gen ~= gen then return false end
 	if not batches then return true end
@@ -764,32 +813,20 @@ function Session._loadSnapshot(self: Session, gen: number, target: number): bool
     end
     self:_seedAllTexts(checkpoint)
 	self._appliedRev = header.snapRev
-	-- Limit how many character graphs remain resident during a long replay.
-	local active: { [string]: boolean } = {}
-	local cost = 0
-	local function cool()
-		for id in active do
-			local state = self._texts[id]
-			if state then TextSync.Compact(state, checkpoint) end
-		end
-		table.clear(active)
-		cost = 0
-	end
-	for _,batch in batches do
+	-- Replay each document once, preserving revision order within its lifetime.
+	-- Key by state, not ID: deletes/replacements can reuse the same script ID.
+	for i,batch in batches do
 		if self._gen ~= gen then return false end
+		if i%50==1 then self:_setStatus("Loading", ("History %d / %d"):format(i,#batches)) end
 		local ok, err = self:_applyBatch(batch)
 		if not ok then error("History replay failed: "..tostring(err),0) end
-		for _,op in batch.o do
-			local id = op.id
-			if op.t == "text" and id and not active[id] and self._texts[id] then
-				active[id] = true
-				cost += self._texts[id].nodeCount
-			end
-		end
-		if cost >= 120000 then cool() end
 		checkpoint()
 	end
-	cool()
+	for state,ops in self._joinOps do
+		TextSync.Replay(state,ops,checkpoint)
+		self._joinOps[state]=nil
+		checkpoint()
+	end
 	self._appliedRev = math.max(self._appliedRev, target)
 	self:_log(Strings.LogLoaded:format(reg:Count(), os.clock() - started))
 	return false
@@ -892,7 +929,7 @@ function Session._captureText(self: Session, inst: Instance, text: string, chang
 	local ops, nextSequence, err = TextSync.ApplyDocumentChanges(state, oldText, text, changes, self._clientId, self._textSequence)
 	self._textSequence = nextSequence
 	if err then
-		self:_warnOnce("text.local." .. inst.ClassName, "Skipped a local script edit: " .. err)
+		self:_pause("Local script edit could not sync: " .. err)
 		return
 	end
 	for _, op in ops do
@@ -1084,7 +1121,11 @@ function Session._hook(self: Session)
 	end
 	table.insert(hooks, RunService.Heartbeat:Connect(function()
 		if not RunService:IsEdit() then
-			self:Stop() -- clear ephemeral presence and leave the relay before play-test
+			-- Never present leaving Edit as a successful user disconnect.
+			self._gen += 1
+			self:_bye()
+			self:_teardown()
+			self:_setStatus("Error","Sync stopped when Studio left Edit. Save locally before reconnecting.")
 		end
 	end))
 end
@@ -1406,8 +1447,14 @@ function Session._applyText(self: Session, op: Op)
 	if state == nil then
 		return
 	end
-	local checkpoint = if self._joining then snapshotBudget(self, self._gen) else nil
-	local ok, err = TextSync.Apply(state, op :: any, checkpoint)
+	if self._joining then
+		local ops = self._joinOps[state]
+		if not ops then ops = {}; self._joinOps[state] = ops end
+		table.insert(ops,op :: any)
+		self._textViewDirty[id] = true
+		return
+	end
+	local ok, err = TextSync.Apply(state, op :: any)
 	if not ok then
 		error("invalid collaborative text operation: " .. tostring(err))
 	end
@@ -1710,13 +1757,14 @@ function Session._sendOutbox(self: Session)
                 return
             end
             self._nextFlushAt=os.clock()+SEND_RETRY_DELAY
+            self._sendLost=true
             self:_log(Strings.LogSendRetry:format(status))
             self:_setStatus("Error",Strings.StatusReconnecting)
             return
         end
         table.remove(self._outbox,1)
         self:_releaseKeys(entry.keys,reply.rev)
-        if self._status=="Error" and not self._blocked then self:_showLive() end
+        if self._sendLost and #self._outbox==0 then self._sendLost=false self:_showLive() end
     end
 end
 
@@ -1769,21 +1817,19 @@ function Session._pollLoop(self: Session, gen: number)
 					return
 				end
 			end
-			if failures == 3 then
+			if failures == 1 then
+				self._pollLost = true
 				self:_setStatus("Error", Strings.StatusReconnecting)
 			end
 			task.wait(math.min(1 + failures, 10))
 			continue
-		end
-		if failures >= 3 then
-			self:_log(Strings.LogRestored)
-			self._status = "Live"
 		end
 		failures = 0
 		if type(reply) ~= "table" then
 			self:_setStatus("Error", Strings.StatusApplyBlocked:format(self._appliedRev + 1))
 			self:_warnOnce("poll.malformed", Strings.LogApplyFailed:format("server returned a malformed poll reply"))
 			applyBlocked = true
+			self._pollLost = true
 			task.wait(SEND_RETRY_DELAY)
 			continue
 		end
@@ -1799,6 +1845,7 @@ function Session._pollLoop(self: Session, gen: number)
 			self:_setStatus("Error", Strings.StatusApplyBlocked:format(self._appliedRev + 1))
 			self:_warnOnce("poll.bad-batches", Strings.LogApplyFailed:format("server returned a malformed batch list"))
 			applyBlocked = true
+			self._pollLost = true
 			task.wait(SEND_RETRY_DELAY)
 			continue
 		end
@@ -1822,6 +1869,7 @@ function Session._pollLoop(self: Session, gen: number)
 		end
 		if batchError then
 			applyBlocked = true
+			self._pollLost = true
 			self:_warnOnce(
 				"apply.rev." .. tostring(batchErrorRev),
 				Strings.LogApplyFailed:format(batchError)
@@ -1834,14 +1882,12 @@ function Session._pollLoop(self: Session, gen: number)
 			self._appliedRev = poll.upto
 		end
 		self:_pruneKeyRevs()
-		if applyBlocked then
+		if applyBlocked or self._pollLost then
 			applyBlocked = false
-			self:_log(Strings.LogRestored)
-			self._status = "Live"
+			self._pollLost = false
+			if not self._sendLost then self:_log(Strings.LogRestored) end
 		end
-		if self._status == "Live" and not self._blocked then
-			self:_showLive()
-		end
+		self:_showLive()
 		if poll.want == true then
 			self:_spawnCompact(gen)
 		end
@@ -1861,6 +1907,16 @@ end
 
 function Session._resync(self: Session, gen: number, reason: string)
 	self:_log(Strings.LogResync:format(reason))
+	if not self:_hasUnsentChanges() then
+		self:_setStatus("Error","Full reload required. Save a local copy before continuing.")
+		local reload = self._cb.Confirm("The server history changed. Reloading replaces local content. Save a local copy first. Cancel to keep this place and pause sync.")
+		if self._gen ~= gen then return end
+		if not reload then
+			self:_pause("Reload cancelled. Local place kept.")
+			return
+		end
+	end
+	-- Studio can change during the confirmation dialog.
 	if self:_hasUnsentChanges() then
 		-- A full join replaces the local place. Stop rather than silently
 		-- discard edits that have not been durably reflected by the server.
@@ -2194,7 +2250,12 @@ function Session._buildAndSendSnapshot(self: Session, gen: number, base: number,
 					table.insert(index, { id, self._reg:IdOf(parent) or group.root, node.Name, node.ClassName })
 					if node:IsA("LuaSourceContainer") then
 						local state = self:_ensureTextState(node, checkpoint)
-						if state then textStates[id] = state end
+						-- The serialized script already carries a deterministic baseline.
+						-- Only omit the graph if Source is exactly the same (drafts can differ).
+						if state then
+							local ok, source = pcall(Schema.Get, node, "Source")
+							if not (state._seed and ok and state._text == source) then textStates[id] = state end
+						end
 					end
 				end
 			end)

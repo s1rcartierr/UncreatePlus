@@ -652,8 +652,8 @@ end
 print("9. starting a play test clears local documents and remote presence")
 gameA:GetService("RunService")._isEdit = false
 check(waitUntil(function()
-	return A.status == "Idle" and A.session:ClientId() == 0
-end, 5), "Studio leaving Edit mode stops the session and clears local state")
+	return A.status == "Error" and A.session:ClientId() == 0
+end, 5), "leaving Edit reports interrupted sync and clears local state")
 check(waitUntil(function()
 	for _, peer in B.peers or {} do
 		if peer.name == "Alice" then

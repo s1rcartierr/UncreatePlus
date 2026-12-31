@@ -213,7 +213,7 @@ do
 	assert(buffer.len(TextSync.Serialize(TextSync.New("empty", ""))) == 9)
 end
 
-print("TEXT SYNC TESTS PASSED")
+
 
 -- Cold script states keep IDs across a snapshot and concurrent edits.
 do
@@ -236,3 +236,32 @@ do
 	assert(buffer.tostring(TextSync.Serialize(cold)) == buffer.tostring(TextSync.Serialize(hot)))
 	assert(TextSync.GetText(lazy) == TextSync.GetText(hot))
 end
+
+-- Bulk replay must preserve the exact RGA, including concurrent edits,
+-- duplicates and tombstones. A failed operation must not mutate cold state.
+do
+	local source = "0123456789" .. utf8.char(0x1f642)
+	local hot = TextSync.New("bulk",source)
+	local other = TextSync.New("bulk",source)
+	local seed = TextSync.Seed("bulk",source)
+	local packed = TextSync.LoadCold("bulk",TextSync.Serialize(seed))
+	local a = assert(TextSync.ReplaceRange(hot,1,6,"xyz",4,1))
+	local b = assert(TextSync.ReplaceRange(other,2,2,"!",6,1))
+	assert(TextSync.Apply(hot,b))
+	local c = assert(TextSync.ReplaceRange(hot,0,1,"",4,4))
+	for _,s in {seed,packed} do
+		TextSync.Replay(s,{a,b,a,c})
+		equal(TextSync.GetText(s),TextSync.GetText(hot),"bulk text")
+		local golden = buffer.tostring(TextSync.Serialize(hot))
+		equal(buffer.tostring(TextSync.Serialize(s)),golden,"bulk history")
+		local bad = table.clone(a)
+		bad.a="12345:678"
+		assert(not pcall(TextSync.Replay,s,{b,bad}))
+		equal(buffer.tostring(TextSync.Serialize(s)),golden,"failed replay atomicity")
+		assert(TextSync.Apply(s,b))
+	end
+	local cycle = TextSync.Serialize(TextSync.Seed("bad","xyz"))
+	buffer.writeu32(cycle,21,3)
+	assert(not pcall(TextSync.LoadCold,"bad",cycle))
+end
+print("TEXT SYNC TESTS PASSED")
